@@ -251,6 +251,10 @@ async function cmdAsk(args) {
   // /v1/ask 的报文里没有权限档：静默收下 --perm 等于让用户以为档位生效了（v0.10.3 实测无效）。
   // 带权限档的路径是 dm <peer> <正文> --perm <档>，这里直接拒绝并指过去。
   if (args.perm !== undefined) throw new Error(L('cli.ask.noPerm'));
+  // 0.14.0-alpha（D1/D3）：--preset <name> 点名本对端这一问要用哪个 agent preset。
+  // 认不认由**接收方**的白名单决定：不在表里就是 403 preset-not-allowed（不悄悄回落到默认档）。
+  if (args.preset === true) throw new Error('--preset needs a value: --preset <name>');
+  const preset = typeof args.preset === 'string' ? args.preset.trim() : '';
   const dir = stateDir(args);
   const me = identity(dir);
   const prompt = args._.join(' ').trim();
@@ -264,7 +268,12 @@ async function cmdAsk(args) {
     senderId: me.instanceId,
     method: 'POST',
     apiPath: '/v1/ask',
-    body: { requestId, prompt, timeoutSec: Number(args.timeout || 300) },
+    body: {
+      requestId,
+      prompt,
+      timeoutSec: Number(args.timeout || 300),
+      ...(preset === '' ? {} : { preset }),
+    },
   });
   const sessionId = accepted.sessionId;
   process.stderr.write(L('cli.ask.dispatched', { name: peer.name, sessionId }) + '\n');
@@ -287,6 +296,11 @@ async function cmdAsk(args) {
     onProgress: (info) => process.stderr.write(info.transport === 'sse' ? '·' : '.'),
   });
   process.stderr.write('\n');
+  // 决定 D3：实际用的 preset 与来源要看得见（202 回执优先，/v1/answer 兜底；都没有就写 ?）
+  const presetName = String(accepted?.preset ?? settled?.preset ?? '') || '?';
+  const sourceRaw = String(accepted?.presetSource ?? settled?.presetSource ?? '');
+  const presetSource = sourceRaw === 'request' || sourceRaw === 'default' ? sourceRaw : '?';
+  process.stderr.write('preset=' + presetName + '（source=' + presetSource + '）\n');
   if (settled.status === 'done') {
     console.log(settled.reply);
     return;

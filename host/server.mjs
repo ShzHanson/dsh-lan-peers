@@ -784,6 +784,30 @@ function normalizeAnswerWaitMs(value) {
   return Math.min(Math.floor(numeric), ANSWER_WAIT_MAX_MS);
 }
 
+/**
+ * 0.14.0-alpha（决定 D1）：/v1/ask 可以点名的 agent preset 白名单。
+ * 归一化口径就放在 agentPreset 的同一个位置（resolveConfig）：字符串化、trim、
+ * 去空、去重、单条 ≤ 32 字符、最多 16 条。缺省 [] = 谁都不许点名。
+ */
+const ASK_PRESET_MAX_ITEMS = 16;
+const ASK_PRESET_MAX_CHARS = 32;
+
+export function normalizeAskPresets(value) {
+  if (value == null) return [];
+  const list = Array.isArray(value) ? value : [value];
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    // 超长的一条永远对不上 ≤32 的线上值：直接丢，不截断（截断会造出一个新名字）
+    if (name === '' || name.length > ASK_PRESET_MAX_CHARS) continue;
+    if (out.includes(name)) continue;
+    out.push(name);
+    if (out.length >= ASK_PRESET_MAX_ITEMS) break;
+  }
+  return out;
+}
+
 /** 正整数旋钮（S1/H4）：非法值一律回落默认，不抛错（老配置里没有这些键） */
 function normalizeCount(value, fallback, { min = 1, max = 10_000 } = {}) {
   if (value == null || value === '') return fallback;
@@ -819,6 +843,9 @@ export function resolveConfig(overrides = {}) {
     allowRemotePrompts: overrides.allowRemotePrompts === true,
     requireEncryption: overrides.requireEncryption !== false,
     agentPreset: String(overrides.agentPreset ?? 'standard'),
+    // 决定 D1：对端**可以**点名要用本机哪个 agent preset，但只认这张白名单。
+    // 缺省 [] = 一律 403 preset-not-allowed，绝不悄悄回落到 agentPreset。
+    askPresets: normalizeAskPresets(overrides.askPresets),
     permission: String(overrides.permission ?? 'read-only'),
     // 0.8.5-α §0.7b 中英双语：lang 只透传（auto / zh / en，非法值回落 auto）；
     // 怎么用由使用侧决定（lib/i18n.mjs 的 resolveLang），这里不读环境、不改输出。
@@ -2779,7 +2806,14 @@ export class MemoryRunner {
         appliedPermission: String(scoped.permission ?? ''),
         permissionHonored: String(scoped.permission ?? '') === stated,
       };
-    if (wanted !== '' && this.sessions.has(wanted)) {
+    // 0.14.0-alpha（D1/D3）：点名 preset 时**只**能新建会话 —— preset 在建会话那一刻定死，
+    // 续上去就是「请求的 preset 悄悄没生效」。没点名时下面这条复用分支一字未改。
+    const statedPreset = typeof options?.preset === 'string' ? options.preset.trim() : '';
+    const createPreset = statedPreset !== '' ? statedPreset : (this.preset ?? '');
+    const presetReport = statedPreset === ''
+      ? {}
+      : { preset: createPreset, presetSource: 'request' };
+    if (wanted !== '' && statedPreset === '' && this.sessions.has(wanted)) {
       const session = this.sessions.get(wanted);
       const startedAt = this.now();
       // 续聊：同一会话的第 n 轮（reply 口吻仍与单轮一致，便于断言 reused 而不是靠文案）
@@ -2799,13 +2833,14 @@ export class MemoryRunner {
       prompt: String(prompt),
       workspace: scoped.workspace,
       permission: scoped.permission,
+      preset: createPreset,
       startedAt,
       completesAt: startedAt + this.delayMs,
       reply: `OK ${firstChars(prompt, 20)}`,
       turns: 1,
     });
     if (options === undefined) return sessionId;
-    return { sessionId, reused: false, ...reported };
+    return { sessionId, reused: false, ...reported, ...presetReport };
   }
 
   poll(sessionId) {
@@ -4653,7 +4688,7 @@ export function createPeerServer(overrides = {}) {
    */
   function normalizeRunnerAnswer(asked) {
     if (typeof asked === 'string') {
-      return { sessionId: asked, reused: false, appliedPermission: '', permissionHonored: false, permissionReason: '' };
+      return { sessionId: asked, reused: false, appliedPermission: '', permissionHonored: false, permissionReason: '', preset: '', presetSource: '' };
     }
     const sessionId = typeof asked?.sessionId === 'string' ? asked.sessionId : '';
     return {
@@ -4662,6 +4697,9 @@ export function createPeerServer(overrides = {}) {
       appliedPermission: typeof asked?.appliedPermission === 'string' ? asked.appliedPermission : '',
       permissionHonored: asked?.permissionHonored === true,
       permissionReason: typeof asked?.permissionReason === 'string' ? asked.permissionReason : '',
+      // 决定 D3：runner 回报的**实际生效** preset（没回报就是空串，绝不由请求值补出来）
+      preset: typeof asked?.preset === 'string' ? asked.preset : '',
+      presetSource: asked?.presetSource === 'request' ? 'request' : (asked?.presetSource === 'default' ? 'default' : ''),
     };
   }
 
@@ -4716,6 +4754,8 @@ export function createPeerServer(overrides = {}) {
     workspaceId = '',
     workspaceName = '',
     permission = '',
+    // 0.14.0-alpha（D1/D3）：已过白名单的点名 preset（空串 = 没点名）
+    preset = '',
     // 0.9.0-α 会话复用策略的三个输入（都由上层决定，这里只执行）：
     //   requestNewSession —— 发送方点名「我要新会话」
     //   approvedNewSession —— 人已经在待批准队列里点头（不再回头去排队）
@@ -4737,6 +4777,8 @@ export function createPeerServer(overrides = {}) {
         // 重放不重新执行：把第一次执行时如实记下的「实际生效档」原样再回一次
         appliedPermission: String(existing.appliedPermission ?? ''),
         permissionHonored: existing.permissionHonored === true,
+        preset: String(existing.preset ?? ''),
+        presetSource: String(existing.presetSource ?? ''),
       };
     }
     // 契约 §1：只允许继续**自己**的 DSH 会话。别人的 id 一律按失效处理 ——
@@ -4832,9 +4874,14 @@ export function createPeerServer(overrides = {}) {
       return { pendingApproval: true, approvalId: record.approvalId, expiresAt: record.expiresAt, reason };
     }
     const askOptions = {};
-    if (action === SESSION_ACTION_REUSE && reusable !== null) askOptions.sessionId = reusable.runnerSessionId;
+    // 决定 D1：点名 preset 时**绝不**续聊既有会话 —— preset 是建会话那一刻定死的，
+    // 续上去就是「请求的 preset 悄悄没生效」。这里不给 sessionId，让 runner 新建。
+    if (action === SESSION_ACTION_REUSE && reusable !== null && preset === '') {
+      askOptions.sessionId = reusable.runnerSessionId;
+    }
     if (typeof workspace === 'string' && workspace !== '') askOptions.workspace = workspace;
     if (typeof permission === 'string' && permission !== '') askOptions.permission = permission;
+    if (preset !== '') askOptions.preset = preset;
     const asked = normalizeRunnerAnswer(
       await runner.ask(prompt, Object.keys(askOptions).length === 0 ? undefined : askOptions),
     );
@@ -4849,6 +4896,16 @@ export function createPeerServer(overrides = {}) {
         + ' honored=' + asked.permissionHonored
         + ' reason=' + asked.permissionReason,
       );
+    }
+    // 决定 D3：**如实**回报实际用的 preset —— runner 才是权威（会话是它建的）。
+    // runner 没回报 = 没生效，那就按本机默认回报，绝不把请求值冒充生效值。
+    const effectivePreset = asked.preset !== '' ? asked.preset : config.agentPreset;
+    const presetSource = asked.preset !== ''
+      ? (preset !== '' ? 'request' : 'default')
+      : 'default';
+    if (preset !== '' && config.logger) {
+      config.logger('preset requested=' + preset + ' applied=' + effectivePreset
+        + ' source=' + presetSource);
     }
     const sessionId = randomUUID();
     const startedAt = config.now();
@@ -4868,6 +4925,9 @@ export function createPeerServer(overrides = {}) {
       permission,
       appliedPermission: asked.appliedPermission,
       permissionHonored: asked.permissionHonored,
+      // 决定 D3：会话记录自己记住「这一问实际用哪个 preset、来源是谁」
+      preset: effectivePreset,
+      presetSource,
       startedAt,
       timeoutSec,
       deadline: startedAt + timeoutSec * 1000,
@@ -4891,6 +4951,9 @@ export function createPeerServer(overrides = {}) {
       // 只透传 runner 的实值：读不到就是 ''，honored 只在它为 true 时为 true
       appliedPermission: asked.appliedPermission,
       permissionHonored: asked.permissionHonored === true,
+      // 决定 D3：实际用的 preset 与来源（'request' | 'default'）
+      preset: effectivePreset,
+      presetSource,
     };
   }
 
@@ -4905,12 +4968,21 @@ export function createPeerServer(overrides = {}) {
       return { status: 'error', error: 'runner-error' };
     }
     result = result ?? {};
+    /**
+     * 决定 D3：/v1/answer 的每一档都把这一问**实际用的** preset 与来源带上
+     * （与 sessionId 同一条路：会话元数据，不是答复正文）。读不到就是空串。
+     */
+    const withPreset = (outcome) => ({
+      ...outcome,
+      preset: String(session.preset ?? ''),
+      presetSource: String(session.presetSource ?? ''),
+    });
     /** 终态（done/error/timeout）都算结算：名额立刻还给 H4 的并发闸 */
     const settle = (outcome) => {
       session.settled = true;
       // 0.9.0-α：用完了才算「最近用过」—— 滑动的复用窗口锚点在这里刷新
       session.lastUsedAt = config.now();
-      return outcome;
+      return withPreset(outcome);
     };
     if (result.status === 'done') {
       return settle({ status: 'done', reply: String(result.reply ?? '') });
@@ -4920,7 +4992,7 @@ export function createPeerServer(overrides = {}) {
     }
     // 会话已完成就不算超时；只有还在跑且过了 deadline 才算 timeout
     if (config.now() >= session.deadline) return settle({ status: 'error', error: 'timeout' });
-    return { status: 'running' };
+    return withPreset({ status: 'running' });
   }
 
   // ---- 路由 --------------------------------------------------------------
@@ -5159,6 +5231,31 @@ export function createPeerServer(overrides = {}) {
     if (timeoutSec == null) {
       return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
     }
+    // ---- 0.14.0-alpha（决定 D1/D3）：可选的 preset ---------------------------
+    // 校验顺序写死：body 形状 → preset 策略 → 派单。preset 不合规在这里就结束，
+    // 既不建会话，也不动 H4 的令牌桶与并发名额（被拒的请求不该被扣配额）。
+    // 形状错（非字符串 / trim 后为空 / 超 32 字符）= 400 bad-request；
+    // 形状对但不在本机白名单 = 403 preset-not-allowed —— 绝不悄悄回落到 config.agentPreset。
+    let requestedPreset = '';
+    if (body.preset !== undefined && body.preset !== null) {
+      if (typeof body.preset !== 'string') {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      const namedPreset = body.preset.trim();
+      if (namedPreset === '' || namedPreset.length > ASK_PRESET_MAX_CHARS) {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      if (!config.askPresets.includes(namedPreset)) {
+        if (config.logger) {
+          config.logger('[ask] preset denied from=' + shortPeer(auth.peerId)
+            + ' preset=' + namedPreset + ' reason=preset-not-allowed');
+        }
+        return { status: 403, body: { error: 'preset-not-allowed' }, peerId: auth.peerId };
+      }
+      requestedPreset = namedPreset;
+    }
+    // 只有点名了 preset 的那一问才会在 202 回包里多出两个键（见下面 202 的注释）
+    const presetNamed = requestedPreset !== '';
     // ---- 0.8.5-α 契约 §2：可选 workspaceId / permission ----------------------
     // 两个都不传 → 接收方默认工作区 + 默认档，下面这一段一行都不多执行（旧客户端行为不变）。
     // 校验顺序照契约写死：未知 workspaceId(409) → 非法 permission(400) → 超上限(403)。
@@ -5293,6 +5390,8 @@ export function createPeerServer(overrides = {}) {
         workspaceId: dispatchScope ? dispatchScope.entry.id : '',
         workspaceName: dispatchScope ? dispatchScope.entry.name : '',
         permission: dispatchScope ? dispatchScope.permission : '',
+        // 0.14.0-alpha（D1）：已过白名单的点名 preset（空串 = 没点名，行为一字不变）
+        preset: requestedPreset,
         // 0.9.0-α §3：发送方点名「我要新会话」（接收方可以用 sessionNewRequestAllowed 拒绝）
         requestNewSession: body.requestNewSession === true,
       });
@@ -5336,6 +5435,10 @@ export function createPeerServer(overrides = {}) {
         sessionId: created.sessionId,
         reused: created.continued === true,
         dmSessionId: created.dmSessionId,
+        // 决定 D3：点名 preset 的那一问，202 就把实际用的 preset 与来源回给调用方。
+        // 没点名时**一个键都不加** —— 老客户端的回包必须一字不差（既有契约，见
+        // host/test/dispatch-workspace.test.mjs 的「回包不得多出字段」那条）。
+        ...(presetNamed ? { preset: created.preset ?? '', presetSource: created.presetSource ?? 'default' } : {}),
         // 契约 §4：点名的派单要把「实际生效的那一组」回给发送方（只有 id + 名字）。
         // permission 的语义是**实际生效档**（读不到就是空串）：绝不把请求值当生效值回给
         // 发送方，那会让界面显示「权限已生效」而执行侧其实是别的档。请求值走
@@ -10729,6 +10832,9 @@ export function createPeerServer(overrides = {}) {
     // 契约 §4：可选的派单范围。两个都不给 → 请求体与以前一字不差（旧面板/CLI 完全不受影响）
     const workspaceId = typeof input?.workspaceId === 'string' ? input.workspaceId.trim() : '';
     const permission = typeof input?.permission === 'string' ? input.permission.trim() : '';
+    // 0.14.0-alpha（D2）：面板派单这条 1:1 通道也能点名 preset；不点名时请求体一字不改。
+    // 白名单判定在接收方（403 preset-not-allowed），这里只做形状（trim + 上限）。
+    const preset = typeof input?.preset === 'string' ? input.preset.trim().slice(0, 32) : '';
     const scoped = workspaceId !== '' || permission !== '';
     const peer = store.getPeer(peerId);
     if (!peer) return { ok: false, reason: 'unpaired' };
@@ -10763,9 +10869,10 @@ export function createPeerServer(overrides = {}) {
           prompt: text,
           timeoutSec,
           ...(previousSessionId === '' ? {} : { sessionId: previousSessionId }),
-          // 只在点名时才带上这两个键：老对端收到的请求体与以前一模一样
+          // 只在点名时才带上这几个键：老对端收到的请求体与以前一模一样
           ...(workspaceId === '' ? {} : { workspaceId }),
           ...(permission === '' ? {} : { permission }),
+          ...(preset === '' ? {} : { preset }),
         },
         timeoutMs: 30_000,
       });

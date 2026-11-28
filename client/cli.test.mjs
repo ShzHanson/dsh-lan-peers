@@ -89,7 +89,15 @@ async function startAskPeer(t) {
     }
     const plain = raw.length ? decryptJson(SECRET, raw.toString('utf8')) : null;
     seen.push({ method: req.method, url: req.url, plain });
-    const value = req.url === '/v1/ask' ? { sessionId: 'sess-ask-1' } : { status: 'done', reply: 'stub-reply', elapsedMs: 5 };
+    // 0.14.0-alpha：真 host 的 202 会回告「实际用的 preset 与来源」，桩照这个契约回
+    const value = req.url === '/v1/ask'
+      ? {
+        sessionId: 'sess-ask-1',
+        ...(plain && typeof plain.preset === 'string' && plain.preset !== ''
+          ? { preset: plain.preset, presetSource: 'request' }
+          : { preset: 'standard', presetSource: 'default' }),
+      }
+      : { status: 'done', reply: 'stub-reply', elapsedMs: 5, preset: 'standard', presetSource: 'default' };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ enc: ENC_VERSION, data: encryptJson(SECRET, value) }));
   });
@@ -140,4 +148,40 @@ test('cli.ask.noPerm：zh/en 两格都在，英文格没有汉字', () => {
     assert.match(text, /--perm/);
     assert.match(text, /dm <peer>/);
   }
+});
+// ---------------------------------------------------------------------------
+// 0.14.0-alpha（决定 D1/D3）：ask --preset
+// ---------------------------------------------------------------------------
+
+test('P6 ask --preset reviewer：报文里出现 preset，stderr 说清用的是哪个档', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync(['ask', '--peer', 'stub', '你好', '--preset', 'reviewer', '--timeout', '5', '--state-dir', peer.dir]);
+
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /stub-reply/);
+  const ask = peer.seen.find((call) => call.url === '/v1/ask');
+  assert.ok(ask, '请求必须真的发出去');
+  // 线上多出来的只有这一个键 —— 形状仍是 {requestId,prompt,timeoutSec}+preset
+  assert.deepEqual(Object.keys(ask.plain).sort(), ['preset', 'prompt', 'requestId', 'timeoutSec']);
+  assert.equal(ask.plain.preset, 'reviewer');
+  // 决定 D3：CLI 输出必须写清「实际用的档 + 来源」
+  assert.match(out.stderr, /preset=reviewer（source=request）/);
+});
+
+test('P6b ask 不带 --preset 照旧：线上没有 preset 键，输出如实写默认档', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync(['ask', '--peer', 'stub', '你好', '--timeout', '5', '--state-dir', peer.dir]);
+
+  assert.equal(out.status, 0, out.stderr);
+  const ask = peer.seen.find((call) => call.url === '/v1/ask');
+  assert.equal('preset' in ask.plain, false, '不点名时线上不许出现 preset 键');
+  assert.match(out.stderr, /preset=standard（source=default）/);
+});
+
+test('P6c --preset 后面没值：当场拒绝，一个请求都不发', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync(['ask', '--peer', 'stub', '你好', '--preset', '--state-dir', peer.dir]);
+  assert.notEqual(out.status, 0, '--preset 没有值必须失败');
+  assert.match(out.stderr, /--preset needs a value/);
+  assert.equal(peer.seen.length, 0);
 });
