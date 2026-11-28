@@ -3378,6 +3378,9 @@ export function createPeerServer(overrides = {}) {
           return digestPromptFn(sessionId, prompt);
         },
         stateDir: config.stateDir,
+        // handoff 文件必须落在**本机工作区**内：session 的写沙箱是 workspace-write，
+        // <stateDir> 在它外面 → 写摘要要去申请提权 → 没人审批就挂到预算耗尽
+        workspace: config.workspace,
         now: config.now,
         log: config.logger,
         modelSummary: config.digestModel,
@@ -3412,9 +3415,11 @@ export function createPeerServer(overrides = {}) {
       promptSession: typeof config.digestPrompt === 'function' ? config.digestPrompt : null,
       budgetMs: SUMMARY_HANDLER_BUDGET_MS,
       now: config.now,
-      // 交接文件必须落在 <stateDir> 内：缺了它就会退到 process.cwd()，宿主 cwd 不可写时
-      // 写入失败 → 静默退回被截断的预览正文（真机表现为"摘要只有 120 字"，看不出是降级）。
+      // 交接文件必须落在**本机工作区**内（config.workspace）：那是 session 写沙箱的边界，
+      // 写到外面这一步就得提权，没人审批就挂到预算耗尽。workspace 缺席才退回 <stateDir>
+      // （缺 stateDir 时会退到 process.cwd()，宿主 cwd 不可写 → 静默退回被截断的预览正文）。
       stateDir: config.stateDir,
+      workspace: config.workspace,
     });
     const out = await handle(job);
     if (!out || out.ok !== true) {

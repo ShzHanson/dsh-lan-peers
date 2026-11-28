@@ -91,12 +91,20 @@ test('W1 在线：hub 派给被指定那一位 → 确定性一条 + agent-remot
   assert.match(seen[0].prompt, /seq 1-40/);
   // 投影预览截断（120 字 + '…'）的绕法：正文落盘、回复只写 DONE —— hub 侧同一套
   assert.match(seen[0].prompt, /\n路径：.+digest-out\.txt\n/, 'handoff 路径必须是绝对路径，且文件名与 hub 侧同一个');
-  // 路径必须落在接收端的 <stateDir> 内。缺 stateDir 时会退到 process.cwd()：宿主 cwd 不可写时
-  // 写文件失败 → 静默退回被截断的预览正文（真机表现就是"摘要只有 120 字"，看不出是降级）。
+  // 路径必须落在接收端的**工作区**内：session 的写沙箱是 workspace-write，边界就是工作区。
+  // 落在 <stateDir>（工作区外面）那一步就要申请提权，没人审批就挂到预算耗尽 —— 真机表现
+  // 是 168 s / 294 s 的 model skipped reason=timeout（另一头成功时只花十几秒）。
+  const memberWorkspace = path.resolve(String(member.server.config.workspace));
   const memberStateDir = path.resolve(String(member.server.config.stateDir));
   const handoff = /路径：(.+digest-out\.txt)/.exec(seen[0].prompt);
   assert.ok(handoff, '提示里必须有交接文件路径');
-  assert.equal(handoff[1], path.join(memberStateDir, 'digest-out.txt'), '交接文件必须落在本机 stateDir 内，不能是 process.cwd()');
+  assert.equal(
+    handoff[1],
+    path.join(memberWorkspace, '.lan-peers-digest', 'digest-out.txt'),
+    '交接文件必须落在本机工作区内（<workspace>/.lan-peers-digest/），不能是 stateDir 或 process.cwd()',
+  );
+  assert.notEqual(handoff[1], path.join(memberStateDir, 'digest-out.txt'), '老路径（stateDir 直下）绝不许再出现：那在沙箱外');
+  assert.equal(handoff[1].startsWith(path.join(memberWorkspace, '.lan-peers-digest') + path.sep), true, '就在这个专用子目录里');
   assert.match(seen[0].prompt, /只写一个词：DONE/);
 
   // 成员 pull 回来的镜像里，模型摘要的 source/by 也得认得出来（不是被悄悄降级成 agent）
