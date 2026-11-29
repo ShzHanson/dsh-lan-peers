@@ -139,9 +139,18 @@ let sessionLogSink = stderrSessionLog;
 let sessionManagerFactory = null;
 const sessionManagers = new Map();
 
-/** 测试专用：把 [session] 行接走（null 还原成 stderr）。 */
-export function setSessionLogForTests(sink) {
+/**
+ * 把 [session] 行接到调用方的日志汇上（null 还原成 stderr）。
+ * 生产入口：host/server.mjs 启动时接成 config.logger，否则这些行只落在 stderr，
+ * 插件日志里看不到 —— 「功能在跑但没有痕迹」比报错更难排查。
+ */
+export function setSessionLogSink(sink) {
   sessionLogSink = typeof sink === 'function' ? sink : stderrSessionLog;
+}
+
+/** 测试专用别名（历史名字，语义与 setSessionLogSink 相同）。 */
+export function setSessionLogForTests(sink) {
+  setSessionLogSink(sink);
 }
 
 /** 测试专用：注入假的会话管理器工厂（null 还原成生产实现）。工厂返回 null 即强制 v1。 */
@@ -161,10 +170,12 @@ function sessionManagerKey({ baseUrl, senderId, secret }) {
   return base + '\n' + String(senderId ?? '') + '\n' + digest;
 }
 
-function createSessionManagerState({ senderId }) {
+function createSessionManagerState({ senderId, log }) {
   const peerTag = String(senderId ?? '').slice(0, 8);
+  // 每条记录可以带自己的 logger（host/server.mjs 传 config.logger），没带才用全局汇。
+  const state = { log: typeof log === 'function' ? log : null };
   const emit = (line) => {
-    const sink = sessionLogSink;
+    const sink = typeof state.log === 'function' ? state.log : sessionLogSink;
     if (typeof sink === 'function') sink(line);
   };
   let mode = 'session';
@@ -173,6 +184,9 @@ function createSessionManagerState({ senderId }) {
   let fallbacks = 0;
   return {
     peerTag,
+    /** 调用方（host/server.mjs）可以把插件 logger 挂上来；null 时回落全局汇 */
+    get log() { return state.log; },
+    set log(fn) { state.log = typeof fn === 'function' ? fn : null; },
     mode: () => mode,
     session: () => session,
     stats: () => ({ mode, sid: session?.sid ?? null, nextSeq: session?.nextSeq ?? 0, handshakes, fallbacks }),
@@ -200,12 +214,20 @@ function createSessionManagerState({ senderId }) {
   };
 }
 
-function sessionManagerFor({ baseUrl, senderId, secret }) {
-  if (sessionManagerFactory) return sessionManagerFactory({ baseUrl, senderId, secret }) ?? null;
+function sessionManagerFor({ baseUrl, senderId, secret, log }) {
+  if (sessionManagerFactory) {
+    const injected = sessionManagerFactory({ baseUrl, senderId, secret }) ?? null;
+    if (injected && typeof log === 'function') injected.log = log;
+    return injected;
+  }
   const key = sessionManagerKey({ baseUrl, senderId, secret });
   const existing = sessionManagers.get(key);
-  if (existing) return existing;
-  const manager = createSessionManagerState({ senderId });
+  // 调用方带了 logger 就挂上去：缓存的实例也接受覆盖（后到的调用说了算）
+  if (existing) {
+    if (typeof log === 'function') existing.log = log;
+    return existing;
+  }
+  const manager = createSessionManagerState({ senderId, log });
   sessionManagers.set(key, manager);
   while (sessionManagers.size > SESSION_MANAGER_LIMIT) {
     sessionManagers.delete(sessionManagers.keys().next().value);
@@ -337,6 +359,7 @@ export async function callPeer({
   timeoutMs = 30_000,
   signal,
   fetchImpl = fetch,
+  log = null,
 }) {
   const { headers, plain } = authHeaders({ secret, senderId, method, apiPath, body });
   const wire = plain.length ? Buffer.from(encryptBytes(secret, plain), 'utf8') : Buffer.alloc(0);
@@ -364,7 +387,7 @@ export async function callPeer({
     session: null,
   });
 
-  const manager = sessionManagerFor({ baseUrl, senderId, secret });
+  const manager = sessionManagerFor({ baseUrl, senderId, secret, log });
   if (!manager || manager.mode() === 'static') return staticCall();
 
   // 握手只发一次：并发的第二个调用等同一份结果，不各开一条会话

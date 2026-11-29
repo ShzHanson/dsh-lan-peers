@@ -427,3 +427,25 @@ test('W7 对照实验：把管理器钉成 static，同一台会话能力对端�
   // 同一台服务器、同样的参数，只差一个管理器状态：W1 的 v2 断言因此不是恒真
   assert.equal(calls.filter((call) => call.headers[ENC_HEADER] === ENC_VERSION_SESSION).length, 0);
 });
+
+test('W8 log 选项优先于全局汇：host/server.mjs 用它把 [session] 行进插件日志', async (t) => {
+  const logs = isolate(t);
+  const stateDir = makeTempStateDir();
+  seedPeers(stateDir, [ALPHA]);
+  const { baseUrl } = await startPeer(t, { stateDir });
+  const proxy = await startHello404Proxy(t, baseUrl);
+  const ownLog = [];
+  const out = await callPeer({
+    baseUrl: proxy.baseUrl,
+    secret: ALPHA.inboundSecret,
+    senderId: ALPHA.peerId,
+    method: 'POST',
+    apiPath: DM_PATH,
+    body: DM_BODY,
+    log: (line) => { ownLog.push(String(line)); },
+  });
+  assert.equal(out?.ok, true);
+  assert.deepEqual(ownLog, ['[session] fallback peer=alpha reason=404'],
+    '给了 log 就必须写它');
+  assert.deepEqual(logs, [], '给了 log 就不该再写全局汇（否则同一行会重复）');
+});

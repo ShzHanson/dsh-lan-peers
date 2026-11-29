@@ -3458,6 +3458,7 @@ export function createPeerServer(overrides = {}) {
           apiPath: DIGEST_SUMMARY_PATH,
           body: job,
           timeoutMs: SUMMARY_BUDGET_MS,
+          log: config.logger,
         });
       },
       // 信任：只认**被指定那一位**的密钥 + by（verifySummaryReply 里按 §4 顺序试密钥）
@@ -11985,6 +11986,7 @@ export function createPeerServer(overrides = {}) {
         // 推送闸 + 3s 上界：对端不在线时这条路由必须**有界**地回来
         timeoutMs: GROUP_PUSH_TIMEOUT_MS,
         fetchImpl: pushFetch,
+        log: config.logger,
       });
     } catch (error) {
       const reason = String(error?.message ?? error);
@@ -12031,6 +12033,7 @@ export function createPeerServer(overrides = {}) {
         // 与邀请推送同一个上界：对方不在线时这条 ack 必须**有界**地放弃
         timeoutMs: GROUP_PUSH_TIMEOUT_MS,
         fetchImpl: pushFetch,
+        log: config.logger,
       });
     } catch {
       if (config.logger) config.logger('[group] invite ack failed gid=' + shortPeerId(id));
