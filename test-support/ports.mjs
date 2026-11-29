@@ -118,12 +118,19 @@ async function stopListening(server) {
   if (typeof server.close !== 'function') return;
   await new Promise((resolve) => {
     let settled = false;
-    const finish = () => { if (settled) return; settled = true; resolve(); };
+    let timer = null;
+    // 兜底定时器必须在 close 先成功时清掉：它虽然 unref 过，却仍是「活着的定时器」，
+    // 而 shutdown 用例断言的是「close 之后一个待触发定时器都不剩」——留 2 秒就会偶发假红。
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      resolve();
+    };
     try {
       const out = server.close(finish);
       if (out && typeof out.then === 'function') out.then(finish, finish);
-      // 少数 server 的 close 既不接回调也不发 'close'：兜底，别把测试挂死。
-      const timer = setTimeout(finish, 2000);
+      timer = setTimeout(finish, 2000);
       if (timer && typeof timer.unref === 'function') timer.unref();
     } catch {
       finish();

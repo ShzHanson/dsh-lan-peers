@@ -23,6 +23,14 @@ async function startPeer(handler) {
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
     const url = new URL(req.url, 'http://127.0.0.1');
+    // 这里的桩扮演的都是 0.13 对端：它不认识 /v1/session/hello（真 host 对未知路径回 404）。
+    // 会话握手的一次性探测因此在 handler 之外回掉 —— 下面每一条断言数的是 v1 契约的
+    // 请求条数，探测不该混进去（v1 请求本身逐字节不变，见 host/test/peer-call-session.test.mjs 的 W2）。
+    if (url.pathname === '/v1/session/hello') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not-found' }));
+      return;
+    }
     await handler({ req, res, url, raw });
   });
   await listenOnRandomPort(server);
@@ -81,9 +89,10 @@ test('a signed GET sends no body at all and undici accepts it', async () => {
       fetchImpl: recording,
     });
     assert.equal(out.status, 'done');
-    assert.equal(inits.length, 1);
+    // 两发：一发一次性的会话握手探测（这个 0.13 桩回 404 → 永久 v1），一发真正的签名 GET
+    assert.equal(inits.length, 2);
     // Buffer.alloc(0) or null would both make undici throw; the field must be absent.
-    assert.equal(inits[0].body, undefined);
+    assert.equal(inits.at(-1).body, undefined);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].method, 'GET');
     assert.equal(seen[0].raw.length, 0);

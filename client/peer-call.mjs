@@ -15,7 +15,21 @@
 //   pairPeer         one-time pairing: ECDH two-round when both sides can, plaintext
 //                    legacy otherwise
 import os from 'node:os';
-import { ENC_VERSION, decryptJson, encryptBytes } from '../lib/wire-crypto.mjs';
+import { createHash, randomBytes } from 'node:crypto';
+import { ENC_VERSION, ENC_VERSION_SESSION, decryptJson, encryptBytes } from '../lib/wire-crypto.mjs';
+import {
+  SESSION_HELLO_PATH,
+  SESSION_ID_HEADER,
+  SESSION_SEQ_HEADER,
+  SESSION_TTL_MS,
+  deriveSessionKeys,
+  generateEphemeral,
+  requestAad,
+  responseAad,
+  sessionOpen,
+  sessionSeal,
+  sharedSecret,
+} from '../lib/session-keys.mjs';
 import { authHeaders, newSecret } from './protocol.mjs';
 import { readPeerEvents } from './sse.mjs';
 
@@ -94,6 +108,225 @@ function sleep(ms, signal) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// 会话传输（0.14.0-α · 前向保密）：把 lib/session-keys.mjs 的会话机接进真正的调用路径
+// ---------------------------------------------------------------------------
+//
+// 静态密钥只证明「谁」，不证明「哪一次」：拿到 peers.json 的人能解开此前录下的全部流量。
+// 这里在**已认证的静态信道**上换出一次性会话密钥（SSH 的做法）：第一条请求先握手，
+// 之后的请求体用 c2s 封、头带 x-peer-enc: v2 + X-Peer-Session + X-Peer-Seq，响应按 s2c 解。
+// 握手自己走 v1 信封（签名 + encryptBytes），**不递归进 callPeer**。
+//
+// 回落决策表（逐条实现，不许合并；日志形状只有 404 / crypto / http-<code> 三种）：
+//   hello 404                  → 该对端**永久** v1，只记一行 fallback，之后不再握手
+//   hello crypto / 网络 / 5xx  → 只这一次 v1，每次发生各记一行 fallback（会话模式保留）
+//   v2 请求 410 session-expired → 丢会话、重握手**一次**、原请求重试**一次**；
+//                                 第二次 410 → 本次 v1 + 一行 fallback（不再重握手）
+//   v2 请求 409 session-seq / 403 session-mismatch → 不重试，原样抛给调用方
+//
+// 状态按 (baseUrl | senderId | sha256(secret) 前 16 位) 分表：secret 换了就是另一个对端身份，
+// 旧会话绝不复用。表里只有会话钥匙，不存 secret 本身，日志里也不出现任何密钥材料。
+
+const SESSION_MANAGER_LIMIT = 64;
+const SESSION_NONCE_BYTES = 32;
+const SESSION_EPH_BYTES = 32;
+
+/** 生产日志汇：与 host/server.mjs 的 [session] 行同形（stderr，不打印任何密钥材料）。 */
+const stderrSessionLog = (line) => {
+  try { process.stderr.write(String(line) + '\n'); } catch { /* 日志不该影响调用 */ }
+};
+let sessionLogSink = stderrSessionLog;
+let sessionManagerFactory = null;
+const sessionManagers = new Map();
+
+/** 测试专用：把 [session] 行接走（null 还原成 stderr）。 */
+export function setSessionLogForTests(sink) {
+  sessionLogSink = typeof sink === 'function' ? sink : stderrSessionLog;
+}
+
+/** 测试专用：注入假的会话管理器工厂（null 还原成生产实现）。工厂返回 null 即强制 v1。 */
+export function setSessionManagerForTests(factory) {
+  sessionManagerFactory = typeof factory === 'function' ? factory : null;
+}
+
+/** 测试专用：清空按对端缓存的会话状态（用例之间不互相继承）。 */
+export function resetSessionManagers() {
+  sessionManagers.clear();
+}
+
+function sessionManagerKey({ baseUrl, senderId, secret }) {
+  const base = String(baseUrl ?? '').replace(/\/+$/, '');
+  // secret 只以摘要形式进键：Map 的键不该成为第二份密钥副本
+  const digest = createHash('sha256').update(String(secret ?? ''), 'utf8').digest('hex').slice(0, 16);
+  return base + '\n' + String(senderId ?? '') + '\n' + digest;
+}
+
+function createSessionManagerState({ senderId }) {
+  const peerTag = String(senderId ?? '').slice(0, 8);
+  const emit = (line) => {
+    const sink = sessionLogSink;
+    if (typeof sink === 'function') sink(line);
+  };
+  let mode = 'session';
+  let session = null;
+  let handshakes = 0;
+  let fallbacks = 0;
+  return {
+    peerTag,
+    mode: () => mode,
+    session: () => session,
+    stats: () => ({ mode, sid: session?.sid ?? null, nextSeq: session?.nextSeq ?? 0, handshakes, fallbacks }),
+    /** 握手成功：会话钥匙只活在这条记录里，临时私钥已在 sendSessionHello 内丢弃 */
+    remember({ sid, c2s, s2c }) {
+      session = { sid: String(sid), c2s, s2c, nextSeq: 0, lastSeqS2C: 0 };
+      handshakes += 1;
+      emit('[session] established peer=' + peerTag + ' sid=' + String(sid).slice(0, 8)
+        + ' ttl=' + Math.round(SESSION_TTL_MS / 1000) + 's');
+    },
+    forget() { session = null; },
+    /** 404：这个对端不认识握手，永久 v1 —— 只抱怨一次 */
+    pinStatic(reason) {
+      if (mode === 'static') return;
+      mode = 'static';
+      session = null;
+      fallbacks += 1;
+      emit('[session] fallback peer=' + peerTag + ' reason=' + reason);
+    },
+    /** 本次回落（crypto / http-<code>）：会话模式保留，下一次还会再试 */
+    countFallback(reason) {
+      fallbacks += 1;
+      emit('[session] fallback peer=' + peerTag + ' reason=' + reason);
+    },
+  };
+}
+
+function sessionManagerFor({ baseUrl, senderId, secret }) {
+  if (sessionManagerFactory) return sessionManagerFactory({ baseUrl, senderId, secret }) ?? null;
+  const key = sessionManagerKey({ baseUrl, senderId, secret });
+  const existing = sessionManagers.get(key);
+  if (existing) return existing;
+  const manager = createSessionManagerState({ senderId });
+  sessionManagers.set(key, manager);
+  while (sessionManagers.size > SESSION_MANAGER_LIMIT) {
+    sessionManagers.delete(sessionManagers.keys().next().value);
+  }
+  return manager;
+}
+
+/** 响应封信：v2 按 s2c 解（sid/seq 必须对得上），v1 按静态密钥解，错误体一律明文 */
+function openSessionResponse(session, json) {
+  const sid = String(json?.sid ?? '');
+  const seq = Number(json?.seq);
+  if (sid !== session.sid || !Number.isInteger(seq) || seq <= session.lastSeqS2C
+    || typeof json?.data !== 'string') {
+    const error = new Error('bad-session-response');
+    error.code = 'bad-session-response';
+    throw error;
+  }
+  const opened = JSON.parse(sessionOpen(session.s2c, seq, responseAad({ sid, seq }), json.data).toString('utf8'));
+  session.lastSeqS2C = seq;
+  return opened;
+}
+
+async function readWireResponse({ res, secret, session }) {
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
+  }
+  if (session && json && json.enc === ENC_VERSION_SESSION) {
+    json = openSessionResponse(session, json);
+  } else if (json && json.enc === ENC_VERSION && typeof json.data === 'string') {
+    json = decryptJson(secret, json.data);
+  }
+  if (!res.ok) {
+    // 消息文案保持不变；把状态码和错误码挂在 Error 上，让调用方能区分
+    // 「永久拒绝」（400 encryption-required）和「可重试」（429 / 传输故障）。
+    const error = new Error(`${res.status} ${json?.error || ''}`.trim());
+    error.status = res.status;
+    error.code = json?.error == null ? null : String(json.error);
+    throw error;
+  }
+  return json;
+}
+
+/**
+ * 握手：x25519 临时密钥 + 32 字节 cnonce，走 **v1 静态信封**（签名覆盖明文，线上传密文）。
+ * 不抛：失败归到 404 / crypto / http-<code> 三档之一，由调用方查决策表。
+ */
+async function sendSessionHello({ baseUrl, secret, senderId, budgetMs, signal, fetchImpl }) {
+  let ephemeral;
+  let cnonce;
+  try {
+    ephemeral = generateEphemeral();
+    cnonce = randomBytes(SESSION_NONCE_BYTES);
+  } catch {
+    return { ok: false, reason: 'crypto' };
+  }
+  const { headers, plain } = authHeaders({
+    secret,
+    senderId,
+    method: 'POST',
+    apiPath: SESSION_HELLO_PATH,
+    body: { eph: ephemeral.publicKey.toString('base64url'), cnonce: cnonce.toString('base64url') },
+  });
+  const budget = AbortSignal.timeout(Math.max(1000, Number(budgetMs) || 30_000));
+  const composed = signal ? AbortSignal.any([signal, budget]) : budget;
+  let res;
+  try {
+    res = await fetchImpl(new URL(SESSION_HELLO_PATH, baseUrl).toString(), {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'application/octet-stream',
+        'X-Peer-Enc': ENC_VERSION,
+      },
+      body: Buffer.from(encryptBytes(secret, plain), 'utf8'),
+      signal: composed,
+    });
+  } catch {
+    // 连不上 / 超时 / 明文层就崩了：没有共享串可派生。日志只允许三种形状，这归 crypto。
+    return { ok: false, reason: 'crypto' };
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch {
+    return { ok: false, reason: 'crypto' };
+  }
+  if (res.status === 404) return { ok: false, reason: '404' };
+  if (res.status !== 200) return { ok: false, reason: 'http-' + res.status };
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  if (json && json.enc === ENC_VERSION && typeof json.data === 'string') {
+    try {
+      json = decryptJson(secret, json.data);
+    } catch {
+      json = null;
+    }
+  }
+  const sid = typeof json?.sid === 'string' ? json.sid : '';
+  const serverEph = Buffer.from(String(json?.eph ?? ''), 'base64url');
+  const snonce = Buffer.from(String(json?.snonce ?? ''), 'base64url');
+  if (sid === '' || serverEph.length !== SESSION_EPH_BYTES || snonce.length !== SESSION_NONCE_BYTES) {
+    return { ok: false, reason: 'crypto' };
+  }
+  let keys;
+  try {
+    // 临时私钥在这一行之后就只剩本函数栈帧：派生完就地丢弃，不进任何表
+    keys = deriveSessionKeys({ shared: sharedSecret(ephemeral.privateKey, serverEph), cnonce, snonce });
+  } catch {
+    return { ok: false, reason: 'crypto' };
+  }
+  return { ok: true, sid, c2s: keys.c2s, s2c: keys.s2c };
+}
+
 export async function callPeer({
   baseUrl,
   secret,
@@ -107,41 +340,105 @@ export async function callPeer({
 }) {
   const { headers, plain } = authHeaders({ secret, senderId, method, apiPath, body });
   const wire = plain.length ? Buffer.from(encryptBytes(secret, plain), 'utf8') : Buffer.alloc(0);
-  const budget = AbortSignal.timeout(Math.max(1000, Number(timeoutMs) || 30_000));
-  const composed = signal ? AbortSignal.any([signal, budget]) : budget;
+  const budgetMs = Math.max(1000, Number(timeoutMs) || 30_000);
+  const composedSignal = () => {
+    const budget = AbortSignal.timeout(budgetMs);
+    return signal ? AbortSignal.any([signal, budget]) : budget;
+  };
 
-  const res = await fetchImpl(new URL(apiPath, baseUrl).toString(), {
-    method,
-    headers: {
-      ...headers,
-      'Content-Type': plain.length ? 'application/octet-stream' : 'application/json',
-      'X-Peer-Enc': ENC_VERSION,
-    },
-    // Undici hard-rejects any body on GET/HEAD (`Request with GET/HEAD method
-    // cannot have body`), empty Buffer included, so the field must be absent.
-    body: wire.length && method !== 'GET' && method !== 'HEAD' ? wire : undefined,
-    signal: composed,
+  // v1：与 0.13 逐字节相同 —— 同一组签名头、同一段密文、同一条「GET/HEAD 不带体」的规则。
+  const staticCall = async () => readWireResponse({
+    res: await fetchImpl(new URL(apiPath, baseUrl).toString(), {
+      method,
+      headers: {
+        ...headers,
+        'Content-Type': plain.length ? 'application/octet-stream' : 'application/json',
+        'X-Peer-Enc': ENC_VERSION,
+      },
+      // Undici hard-rejects any body on GET/HEAD (`Request with GET/HEAD method
+      // cannot have body`), empty Buffer included, so the field must be absent.
+      body: wire.length && method !== 'GET' && method !== 'HEAD' ? wire : undefined,
+      signal: composedSignal(),
+    }),
+    secret,
+    session: null,
   });
 
-  const text = await res.text();
-  let json;
+  const manager = sessionManagerFor({ baseUrl, senderId, secret });
+  if (!manager || manager.mode() === 'static') return staticCall();
+
+  // 握手只发一次：并发的第二个调用等同一份结果，不各开一条会话
+  let pendingHandshake = null;
+  const handshake = () => {
+    if (!pendingHandshake) {
+      pendingHandshake = sendSessionHello({ baseUrl, secret, senderId, budgetMs, signal, fetchImpl })
+        .then((started) => {
+          if (started.ok) manager.remember(started);
+          return started;
+        })
+        .finally(() => { pendingHandshake = null; });
+    }
+    return pendingHandshake;
+  };
+  const fallBack = (reason) => {
+    if (reason === '404') manager.pinStatic('404');
+    else manager.countFallback(reason);
+    return staticCall();
+  };
+
+  const sessionCall = async () => {
+    const session = manager.session();
+    const target = new URL(apiPath, baseUrl);
+    // AAD 与签名都用「真的发出去的那条 path」：URL 归一化之后就不会和 req.url 有出入
+    const path = target.pathname + target.search;
+    const signed = authHeaders({ secret, senderId, method, apiPath: path, body });
+    const ts = String(signed.headers['X-Peer-Ts']);
+    const seq = session.nextSeq + 1;
+    const sealed = signed.plain.length
+      ? Buffer.from(sessionSeal(session.c2s, seq, requestAad({ method, path, ts }), signed.plain), 'utf8')
+      : Buffer.alloc(0);
+    // 无体请求（GET/HEAD）也占一个 seq：重放保护对它们同样有效
+    session.nextSeq = seq;
+    return readWireResponse({
+      res: await fetchImpl(target.toString(), {
+        method,
+        headers: {
+          ...signed.headers,
+          'Content-Type': signed.plain.length ? 'application/octet-stream' : 'application/json',
+          'X-Peer-Enc': ENC_VERSION_SESSION,
+          [SESSION_ID_HEADER]: session.sid,
+          [SESSION_SEQ_HEADER]: String(seq),
+        },
+        body: sealed.length && method !== 'GET' && method !== 'HEAD' ? sealed : undefined,
+        signal: composedSignal(),
+      }),
+      secret,
+      session,
+    });
+  };
+
+  if (!manager.session()) {
+    const started = await handshake();
+    if (!started.ok) return fallBack(started.reason);
+  }
   try {
-    json = JSON.parse(text);
-  } catch {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
+    return await sessionCall();
+  } catch (error) {
+    // 409 session-seq / 403 session-mismatch：重试只会把错误放大，原样抛
+    if (Number(error?.status) !== 410) throw error;
+    manager.forget();
+    const started = await handshake();
+    if (!started.ok) return fallBack(started.reason);
+    try {
+      return await sessionCall();
+    } catch (again) {
+      if (Number(again?.status) !== 410) throw again;
+      // 决策表最后一行：只回落这一次，不再重握手、也不再重复记第二行
+      manager.forget();
+      manager.countFallback('http-410');
+      return staticCall();
+    }
   }
-  if (json && json.enc === ENC_VERSION && typeof json.data === 'string') {
-    json = decryptJson(secret, json.data);
-  }
-  if (!res.ok) {
-    // 消息文案保持不变；把状态码和错误码挂在 Error 上，让调用方能区分
-    // 「永久拒绝」（400 encryption-required）和「可重试」（429 / 传输故障）。
-    const error = new Error(`${res.status} ${json?.error || ''}`.trim());
-    error.status = res.status;
-    error.code = json?.error == null ? null : String(json.error);
-    throw error;
-  }
-  return json;
 }
 
 export function capabilityOf(health) {

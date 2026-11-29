@@ -45,6 +45,24 @@ import {
 import fs from 'node:fs';
 import { ENC_HEADER, ENC_VERSION, decryptBytes, encryptBytes } from '../lib/wire-crypto.mjs';
 import {
+  ENC_VERSION_SESSION,
+  SESSION_HELLO_PATH,
+  SESSION_ID_HEADER,
+  SESSION_MAX_PER_PEER,
+  SESSION_MAX_REQUESTS,
+  SESSION_MAX_TOTAL,
+  SESSION_SEQ_HEADER,
+  SESSION_TTL_MS,
+  createSessionTable,
+  deriveSessionKeys,
+  generateEphemeral,
+  requestAad,
+  responseAad,
+  sessionOpen,
+  sessionSeal,
+  sharedSecret,
+} from '../lib/session-keys.mjs';
+import {
   DM_SYNC_MAX_ITEMS,
   DM_TEXT_MAX_BYTES,
   DmStore,
@@ -367,6 +385,14 @@ export const DM_V1_PATHS = Object.freeze([
 ]);
 
 /**
+ * 0.14.0-α 会话传输：握手端点（per-peer 签名 + v1 信封）。
+ * 从这一条起，之后的请求可以带 X-Peer-Enc: v2 走会话密钥 —— 见 lib/session-keys.mjs。
+ */
+export const SESSION_V1_PATHS = Object.freeze([
+  SESSION_HELLO_PATH,
+]);
+
+/**
  * 0.13.0-α 危险区：身份重置通知（per-peer 签名 + 信封，与 unpair 同一把尺子）。
  * 为什么必须是 per-peer：这条通知的认证靠的正是**即将被销毁的那把**旧密钥 ——
  * 所以它只能在启动时、重生之前发；能签出它的人，就是那个身份本身。
@@ -409,6 +435,7 @@ const KNOWN_V1_PATHS = Object.freeze([
   ...DISPATCH_V1_PATHS,
   ...PEER_RESET_V1_PATHS,
   ...SUMMARY_V1_PATHS,
+  ...SESSION_V1_PATHS,
 ]);
 
 /** §5 ask 默认超时（秒） */
@@ -925,6 +952,24 @@ export function resolveConfig(overrides = {}) {
     logRotateIntervalMs: normalizeCount(overrides.logRotateIntervalMs, LOG_ROTATE_INTERVAL_MS, {
       min: LOG_ROTATE_INTERVAL_MIN_MS,
       max: LOG_ROTATE_INTERVAL_MAX_MS,
+    }),
+    // 0.14.0-α 会话传输（前向保密）：默认 5 分钟 / 4096 请求，每对端 32 条、全局 256 条。
+    // 上界就是模块常量本身 —— 内存界的硬顶不该被配置放开；测试可以把它们调小压到边界。
+    sessionTtlMs: normalizeCount(overrides.sessionTtlMs, SESSION_TTL_MS, {
+      min: 1_000,
+      max: 24 * 3600 * 1000,
+    }),
+    sessionMaxRequests: normalizeCount(overrides.sessionMaxRequests, SESSION_MAX_REQUESTS, {
+      min: 1,
+      max: 1_000_000,
+    }),
+    sessionMaxPerPeer: normalizeCount(overrides.sessionMaxPerPeer, SESSION_MAX_PER_PEER, {
+      min: 1,
+      max: SESSION_MAX_PER_PEER,
+    }),
+    sessionMaxTotal: normalizeCount(overrides.sessionMaxTotal, SESSION_MAX_TOTAL, {
+      min: 1,
+      max: SESSION_MAX_TOTAL,
     }),
   };
 }
@@ -2955,6 +3000,21 @@ function nonEmptyString(value, maxLength = 4096) {
 }
 
 /**
+ * base64/base64url（Node 的解码器两种字母表都收）→ 定长 Buffer；长度不对就 null。
+ * 0.14.0-α 会话握手用它筛 eph/cnonce —— 形状不对在握手前就挡掉，不进 ECDH。
+ */
+function fixedBytes(value, length) {
+  if (typeof value !== 'string' || value === '') return null;
+  let out;
+  try {
+    out = Buffer.from(value, 'base64url');
+  } catch {
+    return null;
+  }
+  return out.length === length ? out : null;
+}
+
+/**
  * 创建 host 服务实例（不自动 listen）。
  *
  * @param {object} overrides 见 resolveConfig；另外：
@@ -3105,6 +3165,19 @@ export function createPeerServer(overrides = {}) {
   /** nonce -> 过期时间 */
   const nonces = new Map();
   let lastNoncePrune = 0;
+
+  /**
+   * 0.14.0-α：会话传输表（sid -> 一次性会话密钥）。只在内存、不落盘、**没有定时器**：
+   * 过期惰性判定（下一次用到它的时候），失效即删；close() 一次清空整表。
+   */
+  const sessionTransport = createSessionTable({
+    ttlMs: config.sessionTtlMs,
+    maxRequests: config.sessionMaxRequests,
+    maxPerPeer: config.sessionMaxPerPeer,
+    maxTotal: config.sessionMaxTotal,
+    now: config.now,
+    log: config.logger,
+  });
 
   /**
    * §2 ECDH 第一轮挂起状态：code -> { privateKey, clientPublicKey, peerId, peerName, baseUrl, expiresAt }。
@@ -11268,6 +11341,62 @@ export function createPeerServer(overrides = {}) {
     if (baseUrl !== '') groupStore.setMemberBaseUrl(store.instanceId, baseUrl);
   }
 
+  /**
+   * POST /v1/session/hello（0.14.0-α）：在**已认证的静态信道**上换出一次性会话密钥。
+   * 走到这一步时 body 已经是 v1 信封解开的明文，签名覆盖的正是这份明文 —— 所以这条
+   * 握手既不可伪造（签名），也不可被静默降级（响应回应仍是 v1 信封，媒体面才切会话）。
+   * sid 一律绑 auth.peerId：会话的表主就是签名证明的那个身份。
+   */
+  function sessionHello(req, rawBody) {
+    const auth = authenticate(req, rawBody);
+    if (!auth.ok) return { status: auth.status, body: { error: auth.error }, peerId: null };
+    let body;
+    try {
+      body = parseJsonBody(rawBody);
+    } catch {
+      return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+    }
+    const clientEph = fixedBytes(body?.eph, 32);
+    const cnonce = fixedBytes(body?.cnonce, 32);
+    if (!clientEph || !cnonce) {
+      return { status: 400, body: { error: 'bad-session-hello' }, peerId: auth.peerId };
+    }
+    const serverEph = generateEphemeral();
+    const snonce = randomBytes(32);
+    let keys;
+    try {
+      keys = deriveSessionKeys({
+        shared: sharedSecret(serverEph.privateKey, clientEph),
+        cnonce,
+        snonce,
+      });
+    } catch {
+      // X25519 解不出来的点（低阶点 / 不是这个曲线的公钥）：握手就地作废
+      return { status: 400, body: { error: 'bad-session-hello' }, peerId: auth.peerId };
+    }
+    const record = sessionTransport.establish({ peerId: auth.peerId, c2s: keys.c2s, s2c: keys.s2c });
+    if (!record) {
+      return { status: 503, body: { error: 'session-unavailable' }, peerId: auth.peerId };
+    }
+    if (config.logger) {
+      config.logger(
+        '[session] established peer=' + String(auth.peerId).slice(0, 8)
+        + ' sid=' + record.sid.slice(0, 8)
+        + ' ttl=' + Math.round(sessionTransport.ttl() / 1000) + 's',
+      );
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        sid: record.sid,
+        eph: serverEph.publicKey.toString('base64url'),
+        snonce: snonce.toString('base64url'),
+      },
+      peerId: auth.peerId,
+    };
+  }
+
   async function dispatch(req, rawBody, url, res) {
     const method = String(req.method ?? 'GET').toUpperCase();
     // S1 路径白名单：群级鉴权（v1 与 v2 等价对待）只允许成员互访路径 + P2 的身份端点，
@@ -11290,6 +11419,11 @@ export function createPeerServer(overrides = {}) {
     if (url.pathname === DIGEST_SUMMARY_PATH) {
       if (method !== 'POST') return { status: 405, body: { error: 'method-not-allowed' } };
       return digestSummaryIn(req, rawBody);
+    }
+    // 0.14.0-α 会话传输：握手（per-peer 签名 + v1 信封；未知方法 405）
+    if (url.pathname === SESSION_HELLO_PATH) {
+      if (method !== 'POST') return { status: 405, body: { error: 'method-not-allowed' } };
+      return sessionHello(req, rawBody);
     }
     // v0.5.0 群：未知的 /v1/group/* 也走这里（404 而不是落到通用 405）
     if (url.pathname.startsWith('/v1/group/')) return groupDispatch(req, rawBody, url, res);
@@ -11320,6 +11454,8 @@ export function createPeerServer(overrides = {}) {
     let responseSecret = null;
     /** S1：群级请求的响应信封密钥（HKDF(groupKey) 的 body key） */
     let groupResponseKey = null;
+    /** 0.14.0-α：这条请求走的是会话（X-Peer-Enc: v2），响应也要用同一个 sid 的 s2c 密钥 */
+    let sessionResponse = null;
     try {
       if (!isAllowedRemote(remoteAddress, config.trustedCidrs)) {
         result = { status: 403, body: { error: 'forbidden-network' } };
@@ -11348,7 +11484,9 @@ export function createPeerServer(overrides = {}) {
             // 0.13.0-α：身份重置通知也是 per-peer 路径 —— 未配对/签名不对一律 401，与 unpair 同门
             || PEER_RESET_V1_PATHS.includes(url.pathname)
             // 决定 C：远端摘要端点同理（未配对 → 401，body 先按对端密钥解开再验签）
-            || SUMMARY_V1_PATHS.includes(url.pathname));
+            || SUMMARY_V1_PATHS.includes(url.pathname)
+            // 0.14.0-α 会话握手：未配对 → 401，body 先按对端密钥解开再验签（握手的第一跳）
+            || SESSION_V1_PATHS.includes(url.pathname));
         if (groupAuthRequest) {
           const groupCtx = localGroupContext();
           if (groupCtx?.groupKey) {
@@ -11392,8 +11530,39 @@ export function createPeerServer(overrides = {}) {
           const peer = peerForRequest(store, req);
           const inboundSecret = peer?.inboundSecret
             ?? (config.acceptSecretFallback ? peer?.secret : undefined);
-          const encrypted = String(req.headers[ENC_HEADER] ?? '') === ENC_VERSION;
-          if (!encrypted && config.requireEncryption) {
+          const encHeader = String(req.headers[ENC_HEADER] ?? '');
+          const sessionRequest = encHeader === ENC_VERSION_SESSION;
+          const encrypted = encHeader === ENC_VERSION;
+          if (sessionRequest) {
+            // 0.14.0-α 会话体：先按 sid+seq 定位会话（表主必须是这个 x-peer-id），
+            // 再按 AAD 解。判定与解密分两步：seq 只在解密成功之后才推进 ——
+            // 否则一个只有 sid、没有密钥的人能靠猜 seq 把真请求挤成 409（拒绝服务）。
+            const accepted = sessionTransport.accept({
+              sid: String(req.headers[SESSION_ID_HEADER] ?? ''),
+              peerId: String(req.headers['x-peer-id'] ?? ''),
+              seq: String(req.headers[SESSION_SEQ_HEADER] ?? ''),
+            });
+            if (!accepted.ok) {
+              result = { status: accepted.status, body: { error: accepted.error } };
+            } else {
+              try {
+                // 无体请求（GET/HEAD）没有密文可解，但 seq 照样要单调 —— 重放保护对它同样有效
+                if (rawBody.length > 0) {
+                  rawBody = sessionOpen(
+                    accepted.record.c2s,
+                    accepted.seq,
+                    requestAad({ method: req.method, path: req.url, ts: headerValue(req, 'x-peer-ts') }),
+                    rawBody.toString('utf8'),
+                  );
+                }
+                sessionTransport.commit(accepted.record, accepted.seq);
+                sessionResponse = accepted.record;
+              } catch {
+                // tag 不对 / AAD 不匹配：不透露任何明文，错误体走明文（客户端才读得到）
+                result = { status: 400, body: { error: 'bad-encryption' } };
+              }
+            }
+          } else if (!encrypted && config.requireEncryption) {
             result = { status: 400, body: { error: 'encryption-required' } };
           } else if (encrypted) {
             if (!inboundSecret) {
@@ -11425,12 +11594,32 @@ export function createPeerServer(overrides = {}) {
       try {
         // 错误体一律明文：群级请求失败时对端可能拿着旧钥（密钥刚轮换），加密过去它连错误码都读不到，
         // 也就无法据此换钥重试。错误体只有 {error, epoch, ...} 之类的码，不含任何密钥。
-        const body = (groupResponseKey && result.status < 400)
-          ? {
-              enc: ENC_VERSION,
-              data: encryptGroupBody(groupResponseKey, Buffer.from(JSON.stringify(result.body), 'utf8')),
-            }
-          : (responseSecret ? encryptOutbound(responseSecret, result.body) : result.body);
+        let body;
+        if (groupResponseKey && result.status < 400) {
+          body = {
+            enc: ENC_VERSION,
+            data: encryptGroupBody(groupResponseKey, Buffer.from(JSON.stringify(result.body), 'utf8')),
+          };
+        } else if (sessionResponse && result.status < 400) {
+          // 0.14.0-α：同一 sid 的 s2c 密钥 + 服务端自己的递增 seq。
+          // 失败体（4xx/5xx）照旧明文 —— 会话已失效时客户端连密钥都没有，加密过去它读不到。
+          const seq = sessionTransport.nextResponseSeq(sessionResponse);
+          body = {
+            enc: ENC_VERSION_SESSION,
+            sid: sessionResponse.sid,
+            seq,
+            data: sessionSeal(
+              sessionResponse.s2c,
+              seq,
+              responseAad({ sid: sessionResponse.sid, seq }),
+              Buffer.from(JSON.stringify(result.body), 'utf8'),
+            ),
+          };
+        } else if (responseSecret) {
+          body = encryptOutbound(responseSecret, result.body);
+        } else {
+          body = result.body;
+        }
         sendJson(res, result.status, body);
       } catch {
         res.destroy();
@@ -12204,6 +12393,9 @@ export function createPeerServer(overrides = {}) {
       // 0.12.1：日志轮转节拍（unref 起来的，热重载必须显式清掉，否则旧实例还在转日志）
       stopLogRotation();
       dispatchPrompts.clear();
+      // 0.14.0-α：会话表一次清空（之后 establish() 一律拒绝、accept() 一律 410）。
+      // 它本来就没有定时器，这条清的是密钥本身 —— 关停之后内存里不该还留着一把能解流的钥匙。
+      sessionTransport.close();
       if (replicaRetryTimer) {
         clearInterval(replicaRetryTimer);
         replicaRetryTimer = null;
@@ -12228,6 +12420,22 @@ export function createPeerServer(overrides = {}) {
      * 的 log 块同一份数）；tick() 走同一个闸门（假时钟没过一个间隔就不动）；armed() 用来
      * 证明 listen() 挂上、close() 清干净（与 uploadSweepArmed() 同一种口径）。
      */
+    /**
+     * 0.14.0-α：会话传输的可见面（**不含密钥**）。size/peek/countFor 给排障与断言，
+     * ttlMs/maxRequests/maxPerPeer/maxTotal 是钳制之后的生效值；close() 与 server.close()
+     * 同一条命门（关停后 establish 一律拒绝）。
+     */
+    sessionTransport: {
+      size: () => sessionTransport.size(),
+      peek: (sid) => sessionTransport.peek(sid),
+      countFor: (peerId) => sessionTransport.countFor(String(peerId ?? '')),
+      ttlMs: () => sessionTransport.ttl(),
+      maxRequests: () => sessionTransport.maxRequests(),
+      maxPerPeer: () => sessionTransport.maxPerPeer(),
+      maxTotal: () => sessionTransport.maxTotal(),
+      closed: () => sessionTransport.isClosed(),
+      close: () => sessionTransport.close(),
+    },
     logRotation: {
       policy: () => ({
         maxBytes: config.logMaxBytes,
