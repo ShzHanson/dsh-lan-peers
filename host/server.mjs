@@ -98,6 +98,7 @@ import {
 // 推送走的就是 /v1/ask 那条 per-peer 签名通道（同一个 callPeer：签名 + 加密体 + 验响应）。
 // 它早已随 lib/group-client.mjs 一起进入本进程，这里只是直接用它，不另造一条通道。
 import { callPeer } from '../client/peer-call.mjs';
+import { createDiscovery, normalizeDiscoveryConfig } from '../lib/discovery.mjs';
 import {
   FILE_CHUNK_HARD_MAX,
   FILE_DEFAULT_CHUNK_BYTES,
@@ -920,6 +921,9 @@ export function resolveConfig(overrides = {}) {
     maxConcurrentSessions: normalizeCount(overrides.maxConcurrentSessions, DEFAULT_MAX_CONCURRENT_SESSIONS),
     // §2 v0.5.0 群：默认关闭，hub 留空表示本机是 hub
     group: normalizeGroupConfig(overrides.group),
+    // 0.14.0-α 地址自发现：默认开（enabled:true, port:17789）。显式 false 时一个 socket、
+    // 一个定时器都不起 —— air-gapped/白名单部署走这条路，行为与这一版之前一字不差。
+    discovery: normalizeDiscoveryConfig(overrides.discovery),
     // 0.8.5-α §5 文件互传旋钮：默认值就是契约值；非法值回落默认（老配置里没有这些键）
     fileAutoAccept: overrides.fileAutoAccept === true,
     fileMaxBytes: normalizeCount(overrides.fileMaxBytes, FILE_DEFAULT_MAX_BYTES, { max: 2 ** 40 }),
@@ -1436,6 +1440,25 @@ export class StateStore {
     // 新记录以磁盘为准：清掉旧的内存 lastSeen 记账，避免读到上一段关系的时间戳
     this.#lastTouch.delete(peerId);
     return loaded.peers[peerId];
+  }
+
+  /**
+   * 只改 baseUrl（地址自发现唯一的写口）：secret / inboundSecret / addedAt / lastSeen 一概不动，
+   * 未知 peer 一律返回 null —— 信标不能凭空造出一个对端（配对是唯一入口）。
+   */
+  setPeerBaseUrl(peerId, baseUrl) {
+    const id = String(peerId ?? '');
+    const next = String(baseUrl ?? '').trim().replace(/\/+$/, '');
+    if (id === '' || next === '') return null;
+    const loaded = this.reloadPeers();
+    const peer = loaded.peers[id];
+    if (!peer) return null;
+    if (String(peer.baseUrl ?? '') === next) return peer;
+    peer.baseUrl = next;
+    writeJson0600(this.peersPath, loaded);
+    // 与 upsertPeer 同一条口径：写盘之后以磁盘为准，清掉内存里的 lastSeen 记账
+    this.#lastTouch.delete(id);
+    return peer;
   }
 
   /**
@@ -12122,11 +12145,41 @@ export function createPeerServer(overrides = {}) {
     rejectApplication: (peerId) => decideApplication(peerId, 'rejected'),
   };
 
+  /**
+   * 0.14.0-α 地址自发现（UDP 信标）。这里只做接线 —— 信标形状、验签判据、地址比较、
+   * 地址变更目录全在 lib/discovery.mjs 里；本文件只交出它读写所需的那几样：
+   * 本机身份、对端表（含密钥）、store 的单字段写口、真实监听端口。
+   * socket 与定时器的生死与 server 完全同一条命门（listen() 起、close() 停）。
+   */
+  const peerDiscovery = createDiscovery({
+    config: config.discovery,
+    logger: config.logger,
+    now: config.now,
+    instanceId: () => store.instanceId,
+    name: () => config.name,
+    peers: () => store.listPeers(),
+    peerRecord: (peerId) => store.getPeer(peerId),
+    setBaseUrl: (peerId, baseUrl) => store.setPeerBaseUrl(peerId, baseUrl),
+    httpPort: () => boundAddress?.port ?? config.listenPort,
+  });
+
   return {
     config,
     store,
     runner,
     httpServer,
+    // 0.14.0-α 地址自发现的可观测面（armed/port/lastError/counters）；close() 与
+    // server.close() 同一条命门 —— 关停之后既不发也不收。
+    discovery: {
+      armed: () => peerDiscovery.isArmed(),
+      port: () => peerDiscovery.port(),
+      lastError: () => peerDiscovery.lastError(),
+      counters: () => peerDiscovery.counters(),
+      settings: () => peerDiscovery.settings(),
+      tick: (reason) => peerDiscovery.tick(reason ?? 'manual'),
+      acceptBeacon: (payload, rinfo) => peerDiscovery.acceptBeacon(payload, rinfo),
+      close: () => peerDiscovery.close(),
+    },
     /** 0.8.5-α 契约 §3 冻结门面：list/accept/reject/send/progress */
     files: filesFacade,
     // 0.8.5-α 契约 §4 冻结门面：私聊（导入/面板/CLI 共用这一份实现）
@@ -12326,6 +12379,9 @@ export function createPeerServer(overrides = {}) {
       const actualPort = boundAddress?.port ?? port;
       // S1/S2 都要真实端口：绑定后才探测地址、才启动成员拉取
       refreshSelfBaseUrl();
+      // 0.14.0-α：地址自发现。绑定失败（端口被另一台实例占着）只记 lastError，
+      // 绝不阻塞 HTTP 监听 —— 发现是增益，不是可用性前提。
+      await peerDiscovery.start();
       if (groupRole === 'member' && !memberTimer) {
         void memberTick();
         memberTimer = setInterval(() => {
@@ -12399,6 +12455,9 @@ export function createPeerServer(overrides = {}) {
       // 0.14.0-α：会话表一次清空（之后 establish() 一律拒绝、accept() 一律 410）。
       // 它本来就没有定时器，这条清的是密钥本身 —— 关停之后内存里不该还留着一把能解流的钥匙。
       sessionTransport.close();
+      // 0.14.0-α：信标的 socket 与定时器一并收尾。顺序在最后的 httpServer.close() 之前 ——
+      // 关停之后既不可能再发一枚包，也不可能再由收包触发一次 peers.json 写入。
+      peerDiscovery.close();
       if (replicaRetryTimer) {
         clearInterval(replicaRetryTimer);
         replicaRetryTimer = null;

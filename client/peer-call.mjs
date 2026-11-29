@@ -32,6 +32,7 @@ import {
 } from '../lib/session-keys.mjs';
 import { authHeaders, newSecret } from './protocol.mjs';
 import { readPeerEvents } from './sse.mjs';
+import { freshAddressFor, logDiscoveryLine, shortPeerId } from '../lib/discovery.mjs';
 
 export const DEFAULT_ANSWER_WAIT_MS = 25_000;
 export const MAX_ANSWER_WAIT_MS = 25_000;
@@ -362,7 +363,30 @@ async function sendSessionHello({ baseUrl, secret, senderId, budgetMs, signal, f
   return { ok: true, sid, c2s: keys.c2s, s2c: keys.s2c };
 }
 
-export async function callPeer({
+/**
+ * 0.8.5-α 起的一次调用；0.14.0-α 在它外面只加了一层「地址变了就再打一次」。
+ *
+ * 自愈口径（2026-11-29 那次 DHCP 换址）：请求以**网络类**失败（ECONNREFUSED/ENETUNREACH…
+ * 由 offlineCodeOf 认定，带 status 的不算）时，问一次地址自发现目录「这位伙伴现在在哪儿」；
+ * 有更新的地址就**只重试一次**，重试用的是不带重试的 callPeerOnce —— 没有循环、没有级联。
+ */
+export async function callPeer(options = {}) {
+  try {
+    return await callPeerOnce(options);
+  } catch (error) {
+    // HTTP 状态（403/400/…）说明对端活着、只是拒绝：不是地址问题，原样抛
+    if (!offlineCodeOf(error)) throw error;
+    const fresh = freshAddressFor(options?.baseUrl);
+    if (!fresh || fresh.baseUrl === String(options?.baseUrl ?? '')) throw error;
+    const emit = typeof options.log === 'function' ? options.log : logDiscoveryLine;
+    try {
+      emit('[discovery] retry peer=' + shortPeerId(fresh.peerId) + ' reason=address-changed');
+    } catch {}
+    return callPeerOnce({ ...options, baseUrl: fresh.baseUrl });
+  }
+}
+
+async function callPeerOnce({
   baseUrl,
   secret,
   senderId,
