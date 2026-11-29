@@ -403,3 +403,40 @@ test('D6 非空证明：验签与重试各自是唯一入口，两处变异各�
   assert.equal(normalizeDiscoveryConfig({ port: 'nope' }).port, 17789);
   assert.equal(normalizeDiscoveryConfig({ port: 70_000 }).port, 17789);
 });
+
+test('D7 报文里的 port 必须是本机 HTTP 端口，而不是 UDP 发现端口（真机踩过）', async () => {
+  // 真机事故：sendBeacons 把 boundPort（17789）同时当成"发到哪"和"报文声明端口"，
+  // 对端于是把我们的 HTTP 地址写成 http://<ip>:17789 —— 链路直接死掉。
+  const sends = [];
+  const fake = {
+    handlers: {},
+    on(event, fn) { this.handlers[event] = fn; },
+    removeListener() {},
+    setBroadcast() {},
+    bind(port, cb) { if (cb) cb(); },
+    address() { return { address: '0.0.0.0', port: 17789 }; },
+    send(buf, off, len, destPort, target) { sends.push({ payload: JSON.parse(String(buf)), destPort, target }); },
+    close() {},
+  };
+  const peer = { peerId: 'peer-http', name: 'B', baseUrl: 'http://192.0.2.9:7788', incomingSecret: 'k'.repeat(32), secret: 'k'.repeat(32) };
+  const disc = createDiscovery({
+    config: { enabled: true, port: 17789 },
+    instanceId: () => 'self-id',
+    name: () => 'A',
+    peers: () => [peer],
+    peerRecord: () => peer,
+    setBaseUrl: () => {},
+    httpPort: () => 7788,
+    interfaces: () => ({ Ethernet: [{ family: 'IPv4', address: '192.0.2.10', netmask: '255.255.255.0', internal: false }] }),
+    socketFactory: () => fake,
+    intervalFn: () => ({ unref() {} }),
+  });
+  await disc.start();
+  const sent = await disc.tick();
+  assert.ok(sent.sent > 0, '至少发出一枚信标');
+  for (const item of sends) {
+    assert.equal(item.payload.port, 7788, '报文里的 port 必须是 HTTP 端口');
+    assert.equal(item.destPort, 17789, '发送目的地才是 UDP 发现端口');
+  }
+  disc.close();
+});
