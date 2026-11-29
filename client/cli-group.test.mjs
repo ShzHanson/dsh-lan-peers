@@ -363,6 +363,13 @@ const HUB_TOKEN = 'cli-group-hub-token';
 async function startRecorder(t, reply) {
   const calls = [];
   const server = http.createServer((req, res) => {
+    // 传输层的一次性会话探测：这里的假对端扮演 0.13（不认识 → 404），
+    // 且不记入 calls —— 断言的"中继次数"数的是业务请求。
+    if (new URL(req.url, 'http://127.0.0.1').pathname === '/v1/session/hello') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not-found' }));
+      return;
+    }
     let raw = '';
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {

@@ -34,6 +34,13 @@ function recorder(handler) {
   const calls = { events: 0, answer: 0, answers: [], eventsAt: [], answerAt: [], abortedAt: [] };
   const fetchImpl = async (url, init = {}) => {
     const path = new URL(String(url)).pathname;
+    // 传输层的一次性会话探测不算业务请求：这里扮演的是 0.13 对端（不认识它 → 404 → 永久 v1）。
+    if (path === '/v1/session/hello') {
+      return new Response(JSON.stringify({ error: 'not-found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (path === '/v1/events') {
       calls.events += 1;
       calls.eventsAt.push(Date.now());

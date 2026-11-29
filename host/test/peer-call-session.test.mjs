@@ -449,3 +449,67 @@ test('W8 log 选项优先于全局汇：host/server.mjs 用它把 [session] 行�
     '给了 log 就必须写它');
   assert.deepEqual(logs, [], '给了 log 就不该再写全局汇（否则同一行会重复）');
 });
+
+test('W9 hello 应答但不合法（crypto）：永久钉成 v1，之后一次探测都不再发', async (t) => {
+  const logs = isolate(t);
+  const stateDir = makeTempStateDir();
+  seedPeers(stateDir, [ALPHA]);
+  const { baseUrl } = await startPeer(t, { stateDir });
+  // 假对端：hello 回 200 + 一段不是会话响应的 JSON（0.13 时代的兜底路由就是这个形状）
+  let helloHits = 0;
+  const proxy = http.createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (path === '/v1/session/hello') {
+      helloHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, note: 'not-a-session' }));
+      return;
+    }
+    const target = new URL(req.url, baseUrl);
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      const up = await fetch(target, { method: req.method, headers: { ...req.headers, host: undefined }, body: Buffer.concat(chunks) });
+      const body = Buffer.from(await up.arrayBuffer());
+      res.writeHead(up.status, { 'Content-Type': up.headers.get('content-type') ?? 'application/json' });
+      res.end(body);
+    });
+  });
+  const info = await listenOnRandomPort(proxy);
+  t.after(() => new Promise((resolve) => { proxy.close(() => resolve()); }));
+
+  const send = () => callPeer({
+    baseUrl: info.url,
+    secret: ALPHA.inboundSecret,
+    senderId: ALPHA.peerId,
+    method: 'POST',
+    apiPath: DM_PATH,
+    body: DM_BODY,
+  });
+  assert.equal((await send())?.ok, true, 'crypto 回落之后 v1 必须照旧可用');
+  const afterFirst = helloHits;
+  assert.equal((await send())?.ok, true);
+  assert.equal(helloHits, afterFirst, 'crypto 属于「这个对端说不出 v2」→ 永久 v1，不再探测');
+  assert.deepEqual(fallbackLines(logs), ['[session] fallback peer=alpha reason=crypto']);
+});
+
+test('W10 群平面不走会话层：/v1/group/* 一个 hello 都不发', async (t) => {
+  isolate(t);
+  const stateDir = makeTempStateDir();
+  seedPeers(stateDir, [ALPHA]);
+  const { baseUrl } = await startPeer(t, { stateDir });
+  let helloHits = 0;
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/v1/session/hello') { helloHits += 1; }
+    seen.push(path);
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  await callPeer({
+    baseUrl, secret: ALPHA.inboundSecret, senderId: ALPHA.peerId,
+    method: 'POST', apiPath: '/v1/group/notes', body: { hello: 1 }, fetchImpl,
+  });
+  assert.equal(helloHits, 0, '群路由不协商会话（服务端群密钥信封优先）');
+  assert.deepEqual(seen, ['/v1/group/notes']);
+});

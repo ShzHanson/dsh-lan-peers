@@ -182,6 +182,7 @@ function createSessionManagerState({ senderId, log }) {
   let session = null;
   let handshakes = 0;
   let fallbacks = 0;
+  let retryAt = 0;
   return {
     peerTag,
     /** 调用方（host/server.mjs）可以把插件 logger 挂上来；null 时回落全局汇 */
@@ -206,11 +207,23 @@ function createSessionManagerState({ senderId, log }) {
       fallbacks += 1;
       emit('[session] fallback peer=' + peerTag + ' reason=' + reason);
     },
-    /** 本次回落（crypto / http-<code>）：会话模式保留，下一次还会再试 */
+    /** 记录一次回落（不改变模式） */
     countFallback(reason) {
       fallbacks += 1;
       emit('[session] fallback peer=' + peerTag + ' reason=' + reason);
     },
+    /**
+     * 暂时性失败（网络 / 5xx / 429）：进入冷却，冷却期内不再探测 —— 但**不**永久放弃，
+     * 因为对端可能只是那一刻忙。
+     */
+    cooldown(reason, ms) {
+      session = null;
+      retryAt = Date.now() + Math.max(1000, Number(ms) || 0);
+      fallbacks += 1;
+      emit('[session] fallback peer=' + peerTag + ' reason=' + reason);
+    },
+    /** 冷却中：本次直接走 v1，连探测都不发 */
+    cooling() { return retryAt > Date.now(); },
   };
 }
 
@@ -387,8 +400,12 @@ export async function callPeer({
     session: null,
   });
 
+  // 群平面不走会话层：服务端的响应封印里 groupResponseKey 优先于会话密钥（群密钥信封），
+  // 客户端若按会话密钥去解就必然解不开。群体本来就有群密钥加密，前向保密是另一个议题。
+  if (apiPath.startsWith('/v1/group/')) return staticCall();
+
   const manager = sessionManagerFor({ baseUrl, senderId, secret, log });
-  if (!manager || manager.mode() === 'static') return staticCall();
+  if (!manager || manager.mode() === 'static' || manager.cooling()) return staticCall();
 
   // 握手只发一次：并发的第二个调用等同一份结果，不各开一条会话
   let pendingHandshake = null;
@@ -403,9 +420,13 @@ export async function callPeer({
     }
     return pendingHandshake;
   };
+  // 回落策略：能确定"这个对端说不出 v2"的失败永久钉成 v1（否则每次调用都多发一次探测，
+  // 既浪费又会污染对外的请求计数）；只是"这一刻不行"的失败进冷却，冷却期内连探测都不发。
+  const PERMANENT_FALLBACK = new Set(['404', 'crypto', 'http-400']);
+  const TRANSIENT_COOLDOWN_MS = 30_000;
   const fallBack = (reason) => {
-    if (reason === '404') manager.pinStatic('404');
-    else manager.countFallback(reason);
+    if (PERMANENT_FALLBACK.has(reason)) manager.pinStatic(reason);
+    else manager.cooldown(reason, TRANSIENT_COOLDOWN_MS);
     return staticCall();
   };
 
