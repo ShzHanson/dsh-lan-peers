@@ -55,7 +55,11 @@ const quietElection = {
   commitTimeoutMs: 60_000,
   tickMs: 60_000,
   jitterMs: 0,
-  peerTimeoutMs: 250,
+  // 250ms 太紧：这条超时是「推到对端」的预算，机器一忙（并行跑门禁 / 桌面应用在场）就会
+  // 把一次成功的邀请记成 unreachable，I8 于是间歇红（实测同一条用例 176ms 与 2177ms 两种耗时）。
+  // 用例要断言的是「账本只有一条 + joinState=invited」这种语义，不是 250ms 内的延迟；
+  // I6（真·不可达）打的是 127.0.0.1:1，连接被拒是瞬时的，不受这里放大影响。
+  peerTimeoutMs: 2_000,
 };
 
 /**
