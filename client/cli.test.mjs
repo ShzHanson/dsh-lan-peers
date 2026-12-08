@@ -96,6 +96,17 @@ async function startAskPeer(t) {
         ...(plain && typeof plain.preset === 'string' && plain.preset !== ''
           ? { preset: plain.preset, presetSource: 'request' }
           : { preset: 'standard', presetSource: 'default' }),
+        // 0.15.0-α（决定 P1）：真 host 的 202 也回告实际生效的模型/来源，桩照契约回
+        ...(plain && typeof plain.model === 'string' && plain.model !== ''
+          ? {
+            model: plain.model,
+            ...(typeof plain.reasoningEffort === 'string' && plain.reasoningEffort !== ''
+              ? { reasoningEffort: plain.reasoningEffort }
+              : {}),
+            modelSource: 'request',
+            reuseReason: 'no-session',
+          }
+          : {}),
       }
       : { status: 'done', reply: 'stub-reply', elapsedMs: 5, preset: 'standard', presetSource: 'default' };
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -183,5 +194,58 @@ test('P6c --preset 后面没值：当场拒绝，一个请求都不发', async (
   const out = await runAsync(['ask', '--peer', 'stub', '你好', '--preset', '--state-dir', peer.dir]);
   assert.notEqual(out.status, 0, '--preset 没有值必须失败');
   assert.match(out.stderr, /--preset needs a value/);
+  assert.equal(peer.seen.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 0.15.0-α（决定 P1）：ask --model / --effort
+// ---------------------------------------------------------------------------
+
+test('P7 ask --model + --effort：报文里出现这两个键，stderr 说清实际用的模型', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync([
+    'ask', '--peer', 'stub', '你好',
+    '--model', 'deepseek-account/deepseek-v4-pro', '--effort', 'max',
+    '--timeout', '5', '--state-dir', peer.dir,
+  ]);
+
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /stub-reply/);
+  const ask = peer.seen.find((call) => call.url === '/v1/ask');
+  assert.ok(ask, '请求必须真的发出去');
+  // 线上多出来的就是这两个键 —— 形状仍是 {requestId,prompt,timeoutSec}+preset/model
+  assert.deepEqual(Object.keys(ask.plain).sort(), ['model', 'prompt', 'reasoningEffort', 'requestId', 'timeoutSec']);
+  assert.equal(ask.plain.model, 'deepseek-account/deepseek-v4-pro');
+  assert.equal(ask.plain.reasoningEffort, 'max');
+  assert.ok(out.stderr.includes('model=deepseek-account/deepseek-v4-pro/max（source=request）'), out.stderr);
+  assert.match(out.stderr, /reuse=no-session/);
+});
+
+test('P7b ask 不带 --model 照旧：线上没有这两个键，stderr 也不写模型行', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync(['ask', '--peer', 'stub', '你好', '--timeout', '5', '--state-dir', peer.dir]);
+
+  assert.equal(out.status, 0, out.stderr);
+  const ask = peer.seen.find((call) => call.url === '/v1/ask');
+  assert.equal('model' in ask.plain, false, '不点名时线上不许出现 model 键');
+  assert.equal('reasoningEffort' in ask.plain, false);
+  assert.doesNotMatch(out.stderr, /model=/);
+});
+
+test('P7c --effort 单独出现：当场拒绝（强度脱离模型没有意义），一个请求都不发', async (t) => {
+  const peer = await startAskPeer(t);
+  const out = await runAsync(['ask', '--peer', 'stub', '你好', '--effort', 'max', '--state-dir', peer.dir]);
+  assert.notEqual(out.status, 0, '--effort 没有 --model 必须失败');
+  assert.match(out.stderr, /--effort needs --model/);
+  assert.equal(peer.seen.length, 0);
+});
+
+test('P7d --model / --effort 后面没值：当场拒绝，一个请求都不发', async (t) => {
+  const peer = await startAskPeer(t);
+  for (const argv of [['--model'], ['--model', 'p/m', '--effort']]) {
+    const out = await runAsync(['ask', '--peer', 'stub', '你好', ...argv, '--state-dir', peer.dir]);
+    assert.notEqual(out.status, 0, argv.join(' ') + ' 必须失败');
+    assert.match(out.stderr, /needs a value/);
+  }
   assert.equal(peer.seen.length, 0);
 });

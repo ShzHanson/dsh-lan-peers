@@ -260,8 +260,9 @@ test('§1/§6 capability 与 pairingMode：legacy 不宣告 pair-ecdh 且拒绝 
   const legacyHealth = await request(legacy.baseUrl, { path: '/v1/health', signed: false });
   // v0.4.0 · capability per DESIGN §12.2；v0.4.1 追加 unpair；v0.5.0 追加 group；
   // v0.8.0 追加 group-advertise（老对端不认识就忽略）
+  // 0.15.0-α 追加 session-list（与 pairingMode 无关的能力位）
   assert.deepEqual(legacyHealth.json.capability, [
-    'ask', 'pair', 'stream', 'unpair', 'group', 'group-advertise',
+    'ask', 'pair', 'stream', 'unpair', 'group', 'group-advertise', 'session-list',
   ]);
   const { code } = legacy.server.issuePairingCode();
   const ecdhAttempt = await post(legacy.baseUrl, '/v1/pair', round1Body(code, generateKeyPair()));
@@ -271,7 +272,7 @@ test('§1/§6 capability 与 pairingMode：legacy 不宣告 pair-ecdh 且拒绝 
   const strict = await startServer(t, { stateDir: makeTempStateDir(), pairingMode: 'ecdh' });
   const strictHealth = await request(strict.baseUrl, { path: '/v1/health', signed: false });
   assert.deepEqual(strictHealth.json.capability, [
-    'ask', 'pair', 'pair-ecdh', 'stream', 'unpair', 'group', 'group-advertise',
+    'ask', 'pair', 'pair-ecdh', 'stream', 'unpair', 'group', 'group-advertise', 'session-list',
   ]);
   const legacyPair = await post(strict.baseUrl, '/v1/pair', {
     code: '123456',

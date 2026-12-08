@@ -94,8 +94,9 @@ test('§11.1 GET /v1/health 无认证 200，peers 计数正确', async (t) => {
   assert.match(health.json.version, /^\d+\.\d+\.\d+/);
   // v0.4.0 · capability per DESIGN §12.2（旧的 ask/pair 保留）；v0.4.1 追加 unpair；
   // v0.5.0 追加 group；v0.8.0 追加 group-advertise（契约 §9.5：三处记账同步，保持 deepEqual）
+  // 0.15.0-α 追加 session-list（会话/模型清单端点，名字与 ZCODE-对接指南.md 一致）
   assert.deepEqual(health.json.capability, [
-    'ask', 'pair', 'pair-ecdh', 'stream', 'unpair', 'group', 'group-advertise',
+    'ask', 'pair', 'pair-ecdh', 'stream', 'unpair', 'group', 'group-advertise', 'session-list',
   ]);
   assert.equal(health.json.peers, 2);
 

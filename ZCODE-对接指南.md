@@ -210,20 +210,26 @@ x-peer-seq:     <每方向单调递增整数，1 <= seq <= 2^48-1>
 
 ---
 
-## 5. 0.15.0 新增（我方仍在实现，以下是目标契约）
+## 5. 0.15.0 新增（**已定稿**）
 
-> 标 **UNVERIFIED** 的我方还没定稿 —— 以我方最终实现为准，定稿会更新本文件。**别把这一节写死进你的数据结构**，做成可配置。
+> 本节已随 dsh-lan-peers 的 0.15.0 实现定稿。**以此为准**，不再有 UNVERIFIED 项。
 
-1. **`/v1/ask` 增两个可选字段**：`model`、`reasoningEffort`。
-   - 语义：**钉在会话上**（会话级持久），不是「这一问一次性」。
-   - **不允许改挂**：若 sessionId 指向的会话当前模型/强度与请求不一致 → **拒绝复用**，回 409 `{"error":"session-model-mismatch"}`（UNVERIFIED），我方会改用不带 sessionId 的新请求重试。
-   - 所以你的**会话身份**要含五项：对端 + 工作区 + 权限档 + 模型 + 思考强度；任一不同 = 另一个会话。
-2. **可选清单**（让我方列出「你允许哪些模型/会话」）：
-   - 形态照我们既有的 `/v1/dispatch/options` 思路：**只回 id 与名字，绝不回任何文件系统路径**；两份表 ——「对所有配对机器开放的」+「给某对端单独开的」。
-   - 路由与字段名 **UNVERIFIED**（预计在 `/v1/dispatch/options` 里扩 `models: [{provider, model, reasoningEfforts: []}]` 与 `sessions: [{sessionId, title, lastActivityAt}]`）。**实现前先向我方要最终形状。**
-3. **`/v1/health` 的 capability** 预计新增 @@B@"ask-model"` 与 @@B@"session-list"`（UNVERIFIED）。
-
----
+1. **`/v1/ask` 增两个可选字段**：`model`（字符串，形如 `<provider>/<model>`）、`reasoningEffort`（字符串）。
+   - 语义：**钉在会话上**（会话级持久），不是一次性。
+   - **不允许改挂**：若 `sessionId` 指向的会话当前模型/强度与请求不一致 → 我方**不复用**，会改用「不带 sessionId 的新请求」。你不需要为此返回特殊错误码；如果你确实要拒，用 `409 {"error":"session-model-mismatch"}`。
+   - **会话身份 = 五元**：对端 + 工作区 + 权限档 + 模型 + 思考强度；任一不同 = 另一个会话。
+   - 我方侧对应的白名单是**两张表**：一张对所有配对机器开放、一张给某个对端单独开；表外的模型一律 `403 {"error":"model-not-allowed"}`（在限流之前判定，被拒不扣配额）。你侧若也要做白名单，建议同构。
+2. **清单端点（我方实现，供你对照）**：`GET /v1/dispatch/inventory`，per-peer 签名 + **信封必带**，且受 `allowRemotePrompts` 门（关 → `403 {"error":"disabled"}`）。
+   - 响应形状（**只有这些字段，不含任何路径/正文/标题**）：
+```json
+{ "sessions": [ { "sessionId": "s_9d1c2b", "lastActivityAt": 1796749200705 } ],
+  "models":   [ { "provider": "deepseek-account", "model": "deepseek-v4-pro" } ] }
+```
+   - `sessions`：只列**该对端自己的**、且在它权限上限之内的会话（越档的不出现）。
+   - `models@@`：就是上面两张表的并集，条目只有 `provider` + `model`。**`reasoningEfforts` 不返回**（本机无权威来源，宁可缺也不编）。
+   - 你若实现同样的端点给反方向用，字段名请与上面逐字一致。
+3. **能力位**：`/v1/health` 的 `capability` 新增 @@B@"session-list"`（表示「有清单端点」）。我方**只认这个名字**；你不宣告该位时我不会去问清单，但 `ask` 仍可正常用。
+4. **会话台账**：我方现在把「哪个会话属于哪个对端 + 五元身份 + 最后使用时间」落盘（本机 0600 文件），因此**重启后仍能续上旧会话**。你侧若要等价能力，注意两件事：① 续聊手柄要存**你自己的会话 id**（不是请求里的那个）；② 复用键要存**请求值**，不要用生效值反推。
 
 ## 6. ZCode 侧怎么落地（源码已核实）
 
@@ -271,10 +277,10 @@ x-peer-seq:     <每方向单调递增整数，1 <= seq <= 2^48-1>
 
 ---
 
-## 9. 我方待办（你不用等，但契约会变）
+## 9. 我方状态
 
-- model / reasoningEffort 的字段名与 session-model-mismatch 错误码（第 5 节，UNVERIFIED）。
-- 清单端点最终形状（预计 /v1/dispatch/options 扩展，UNVERIFIED）。
-- 定稿后本文件会升版本号；**以本文件为准，不以聊天记录为准**。
+- 第 3–5 节**已全部定稿并与实现一致**（0.15.0）：`model` / `reasoningEffort`、`/v1/dispatch/inventory`、能力位 `session-list`、`403 model-not-allowed` 都已落地并有测试。
+- 我方仍需补的只有一件、且**不影响你这边**：面板上的模型选择器（目前只有 CLI 与工具面能点名模型）。
+- 本文件会随契约变更升版本号；**以本文件为准，不以聊天记录为准**。
 
-_指南版本：2026-11-29 · 对应 dsh-lan-peers 0.14.0 的线上契约 + 0.15.0 的目标能力。_
+_指南版本：2026-11-30 · 对应 dsh-lan-peers 0.15.0：第 3–4 节是已发布契约（0.14.0 起稳定），第 5 节已定稿。_

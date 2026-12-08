@@ -81,9 +81,14 @@ import {
   SESSION_ACTION_REUSE,
   SESSION_REUSE_REASONS,
   decideSessionAction,
+  normalizeEffortKey,
+  normalizeModelKey,
   normalizeWorkspaceKey,
 } from '../lib/session-reuse.mjs';
 import { readSessionReusePrefs } from '../lib/session-reuse-prefs.mjs';
+// 0.15.0-α（P2a）：会话台账落盘（<stateDir>/session-ledger.json）—— 重启后还能续上旧会话。
+// 读侧永不交回 workspace：那条本机绝对路径只许留在本机文件里。
+import { SessionLedger } from '../lib/session-ledger.mjs';
 // 0.12.5-alpha（slice A）入群邀请：推送式授权。落盘形状在 lib 里（接收方一份、邀请方账本一份），
 // 走线/门禁在本文件与 lib/admin.mjs。
 import {
@@ -337,6 +342,9 @@ export const CAPABILITIES = Object.freeze([
   'unpair',
   'group',
   'group-advertise',
+  // 0.15.0-α（P2b）：GET /v1/dispatch/inventory —— 只报「会话 id + 最近活动时间」与
+  // 「我能点名的模型」。名字与 ZCODE-对接指南.md 里已有的一字不差（不造新名）。
+  'session-list',
 ]);
 
 /**
@@ -418,6 +426,10 @@ export const SUMMARY_V1_PATHS = Object.freeze([
 export const DISPATCH_V1_PATHS = Object.freeze([
   '/v1/dispatch/options',
   '/v1/dispatch/approval',
+  // 0.15.0-α（P2b）：跨机会话/模型清单。**这条路径进这个数组是安全要害**：
+  // 它同时喂给 KNOWN_V1_PATHS 与 per-peer 门控名单（见 httpServer 里的 authenticated），
+  // 少了它，强制加密/信封协商那整段根本不执行 —— 明文也能进 handler，而测试全绿。
+  '/v1/dispatch/inventory',
 ]);
 
 /** 已知 /v1 路径（用错方法 → 405，而不是 404） */
@@ -836,6 +848,99 @@ export function normalizeAskPresets(value) {
   return out;
 }
 
+/**
+ * 0.15.0-α（决定 P1）：/v1/ask 可以点名的**模型**白名单（两张表：全局 + 每对端特有）。
+ *
+ * 线上值是一段字符串 `<provider>/<model>`（例：`deepseek-account/deepseek-v4-pro`）——
+ * 只写 model 会在同名模型出现在两个 provider 下时变成歧义，所以 provider 必须写上。
+ * 白名单条目可以是：
+ *   · 精确的 `<provider>/<model>`；
+ *   · `<provider>/*` —— 该 provider 的任何模型（新增模型不必改配置）；
+ *   · `*` —— 任何 provider/模型（仍然只能选 DSH 目录里真实存在的那条）。
+ * 归一化口径同 normalizeAskPresets：字符串化、trim、去空、去重、单条 ≤ 96 字符、最多 32 条。
+ * **缺省空表 = 谁都不能点名模型**（与 askPresets 一致）：默认不放开这件事。
+ */
+const ASK_MODEL_MAX_ITEMS = 32;
+const ASK_MODEL_MAX_CHARS = 96;
+
+export function normalizeAskModels(value) {
+  if (value == null) return [];
+  const list = Array.isArray(value) ? value : [value];
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    // 超长的一条永远对不上 ≤96 的线上值：直接丢，不截断（截断会造出一个新名字）
+    if (name === '' || name.length > ASK_MODEL_MAX_CHARS) continue;
+    if (out.includes(name)) continue;
+    out.push(name);
+    if (out.length >= ASK_MODEL_MAX_ITEMS) break;
+  }
+  return out;
+}
+
+/**
+ * 每对端特有表：`{ peerId: [ ...条目 ] }`。peerId 走 trim、≤128 字符；值交给
+ * normalizeAskModels（同一套口径）。形状不对的条目整条丢掉 —— 坏配置只少一条权限，
+ * 绝不让派单流程起不来。
+ */
+export function normalizeAskModelsByPeer(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out = {};
+  for (const [rawId, rawList] of Object.entries(value)) {
+    const peerId = typeof rawId === 'string' ? rawId.trim() : '';
+    if (peerId === '' || peerId.length > 128) continue;
+    const models = normalizeAskModels(rawList);
+    if (models.length === 0) continue;
+    out[peerId] = models;
+  }
+  return out;
+}
+
+/**
+ * 线上模型名的形状：`<provider>/<model>`，两段都非空、都是 [A-Za-z0-9_.-]、
+ * 各自 ≤ 64、整串 ≤ 96。形状错 = 400（与 preset 的「形状错 400」同一口径）。
+ */
+const MODEL_SEGMENT = /^[A-Za-z0-9_.-]{1,64}$/;
+
+export function isModelSpec(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
+  if (text === '' || text.length > ASK_MODEL_MAX_CHARS) return false;
+  const parts = text.split('/');
+  if (parts.length !== 2) return false;
+  return MODEL_SEGMENT.test(parts[0]) && MODEL_SEGMENT.test(parts[1]);
+}
+
+/** 强度 id 的形状：一段 [A-Za-z0-9_-]，≤ 32（真值由 DSH 目录判定，这里只挡垃圾） */
+const EFFORT_ID = /^[A-Za-z0-9_-]{1,32}$/;
+
+export function isEffortId(value) {
+  return typeof value === 'string' && EFFORT_ID.test(value.trim());
+}
+
+/** 一条白名单条目是否放行某个 `provider/model`（精确 / provider/* / *） */
+export function askModelAllowed(entries, wanted) {
+  const spec = typeof wanted === 'string' ? wanted.trim() : '';
+  if (spec === '') return false;
+  const slash = spec.indexOf('/');
+  const provider = slash < 0 ? spec : spec.slice(0, slash);
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry === '*') return true;
+    if (entry === spec) return true;
+    if (entry === provider + '/*') return true;
+  }
+  return false;
+}
+
+/** 两张表并起来：全局开放表 ∪ 该对端特有表（去重，保持配置顺序） */
+export function askModelsForPeer(config, peerId) {
+  const global = Array.isArray(config?.askModels) ? config.askModels : [];
+  const byPeer = config?.askModelsByPeer && typeof config.askModelsByPeer === 'object' ? config.askModelsByPeer : {};
+  const local = Array.isArray(byPeer?.[peerId]) ? byPeer[peerId] : [];
+  return [...new Set([...global, ...local])];
+}
+
 /** 正整数旋钮（S1/H4）：非法值一律回落默认，不抛错（老配置里没有这些键） */
 function normalizeCount(value, fallback, { min = 1, max = 10_000 } = {}) {
   if (value == null || value === '') return fallback;
@@ -874,6 +979,9 @@ export function resolveConfig(overrides = {}) {
     // 决定 D1：对端**可以**点名要用本机哪个 agent preset，但只认这张白名单。
     // 缺省 [] = 一律 403 preset-not-allowed，绝不悄悄回落到 agentPreset。
     askPresets: normalizeAskPresets(overrides.askPresets),
+    // 决定 P1：模型白名单两张表。缺省空表 = 谁都不能点名模型（与 askPresets 同一口径）。
+    askModels: normalizeAskModels(overrides.askModels),
+    askModelsByPeer: normalizeAskModelsByPeer(overrides.askModelsByPeer),
     permission: String(overrides.permission ?? 'read-only'),
     // 0.8.5-α §0.7b 中英双语：lang 只透传（auto / zh / en，非法值回落 auto）；
     // 怎么用由使用侧决定（lib/i18n.mjs 的 resolveLang），这里不读环境、不改输出。
@@ -3150,6 +3258,16 @@ export function createPeerServer(overrides = {}) {
     logger: config.logger,
   });
   /**
+   * 0.15.0-α（P2a）：<stateDir>/session-ledger.json —— 内存 sessions 表的**落盘影子**。
+   * 只记「对端 + 归一化工作区 + 请求档 + 请求模型 + 强度 → runner 会话 id」，正文一律不落盘。
+   * triple.workspace 只存在这份文件里，读侧永不外发；条数上限沿用 MAX_SESSIONS。
+   */
+  const sessionLedger = new SessionLedger({
+    stateDir: config.stateDir,
+    now: config.now,
+    maxRecords: MAX_SESSIONS,
+  });
+  /**
    * approvalId -> { prompt, requestId, timeoutSec, dmSessionId }。
    * **只在内存**：待批准记录的正文永不落盘（契约 §3），重启后这条记录只能作废。
    * 键上限沿用 MAX_SESSIONS，避免对端狂发把内存堆爆。
@@ -4797,6 +4915,10 @@ export function createPeerServer(overrides = {}) {
       // 决定 D3：runner 回报的**实际生效** preset（没回报就是空串，绝不由请求值补出来）
       preset: typeof asked?.preset === 'string' ? asked.preset : '',
       presetSource: asked?.presetSource === 'request' ? 'request' : (asked?.presetSource === 'default' ? 'default' : ''),
+      // 决定 P1：runner 回报的**实际生效**模型/强度（同一口径：读不到就是空串）
+      model: typeof asked?.model === 'string' ? asked.model : '',
+      reasoningEffort: typeof asked?.reasoningEffort === 'string' ? asked.reasoningEffort : '',
+      modelSource: asked?.modelSource === 'request' ? 'request' : 'unsupported',
     };
   }
 
@@ -4816,15 +4938,75 @@ export function createPeerServer(overrides = {}) {
       && right !== null && typeof right === 'object'
       && String(left.peerId ?? '') === String(right.peerId ?? '')
       && String(left.workspace ?? '') === String(right.workspace ?? '')
-      && String(left.permission ?? '') === String(right.permission ?? '');
+      && String(left.permission ?? '') === String(right.permission ?? '')
+      // 0.15.0-α（决定 P1）：模型与强度也是身份的一段 —— 会话的模型是会话级持久的
+      && normalizeModelKey(left.model) === normalizeModelKey(right.model)
+      && normalizeEffortKey(left.reasoningEffort) === normalizeEffortKey(right.reasoningEffort);
   }
 
   /**
-   * 找可复用会话：三元全等，且它真有一个 runner 会话 id。
-   * 发送方点了锚点时**优先**用锚点那条（仍要三元全等 —— 锚点不是免检通行证），
+   * 找出「对端/工作区/权限档都一样、只有模型/强度不同」的那一条 —— 它是
+   * `model-mismatch` 的证据（决定 P1：不允许改挂，必须新开会话）。找不到返回 null。
+   */
+  function findModelMismatchInMemory(triple) {
+    let found = null;
+    for (const record of sessions.values()) {
+      const other = record.triple;
+      if (other === null || typeof other !== 'object') continue;
+      if (String(other.peerId ?? '') !== String(triple.peerId ?? '')) continue;
+      if (String(other.workspace ?? '') !== String(triple.workspace ?? '')) continue;
+      if (String(other.permission ?? '') !== String(triple.permission ?? '')) continue;
+      if (typeof record.runnerSessionId !== 'string' || record.runnerSessionId === '') continue;
+      const stamp = Number.isFinite(record.lastUsedAt) ? record.lastUsedAt : 0;
+      if (found === null || stamp > found.lastUsedAt) found = { lastUsedAt: stamp, runnerSessionId: record.runnerSessionId, triple: other };
+    }
+    return found;
+  }
+
+  /**
+   * 0.15.0-α（P2a）：两张账 —— 内存（本进程刚用过的）∪ 落盘台账（上次进程用过的）。
+   * 内存里没有、台账里有，就是「重启之后还能续上」的那条路。
+   * reason 词表不变：这台只是把「找得到」这件事从内存扩到盘上。
+   */
+  function findModelMismatch(triple) {
+    let found = findModelMismatchInMemory(triple);
+    const durable = found === null ? sessionLedger.findCoreMismatch(triple) : null;
+    if (durable !== null) {
+      // 台账读侧不带 workspace：核心三元已证明全等，用**本次请求**的那三段补上，
+      // 只有模型/强度取自台账那条（它们正是「不一样」的那两维）。
+      found = {
+        lastUsedAt: durable.lastActivityAt,
+        runnerSessionId: durable.sessionId,
+        triple: {
+          ...triple,
+          model: durable.model,
+          reasoningEffort: durable.reasoningEffort,
+        },
+      };
+    }
+    return found;
+  }
+
+  /**
+   * 找可复用会话：五元全等，且它真有一个 runner 会话 id。
+   * 发送方点了锚点时**优先**用锚点那条（仍要五元全等 —— 锚点不是免检通行证），
    * 否则取最近用过的那条。找不到返回 null（= 新建）。
+   *
+   * 0.15.0-α（P2a）：**先查台账、再查内存**（进程刚起来时内存是空的，台账是唯一还在的那份）。
+   * 台账的读侧只回 { sessionId, lastActivityAt } —— 它不交回 workspace，也就没有外发路径的机会。
    */
   function findReusableSession(triple, anchor) {
+    // 内存是**本进程的活账**：它有的那条就是最准的（创建与结算两处都双写，两边时间戳一致）。
+    // 台账不是「第二意见」，而是「内存里没有时唯一的来源」—— 重启之后内存是空的，
+    // 那一刻只有盘上的记录还能把这一问接回旧会话。
+    const fromMemory = findReusableSessionInMemory(triple, anchor);
+    if (fromMemory !== null) return fromMemory;
+    const durable = sessionLedger.findReusable(triple, anchor);
+    if (durable === null) return null;
+    return { lastUsedAt: durable.lastActivityAt, runnerSessionId: durable.sessionId, triple };
+  }
+
+  function findReusableSessionInMemory(triple, anchor) {
     let best = null;
     let anchored = null;
     for (const record of sessions.values()) {
@@ -4853,6 +5035,10 @@ export function createPeerServer(overrides = {}) {
     permission = '',
     // 0.14.0-alpha（D1/D3）：已过白名单的点名 preset（空串 = 没点名）
     preset = '',
+    // 0.15.0-α（决定 P1）：已过白名单的点名模型 `provider/model`（空串 = 没点名）
+    // 与它自己的强度 id（'' = 没点名；强度只在点名模型时才可能非空）
+    model = '',
+    modelEffort = '',
     // 0.9.0-α 会话复用策略的三个输入（都由上层决定，这里只执行）：
     //   requestNewSession —— 发送方点名「我要新会话」
     //   approvedNewSession —— 人已经在待批准队列里点头（不再回头去排队）
@@ -4876,6 +5062,11 @@ export function createPeerServer(overrides = {}) {
         permissionHonored: existing.permissionHonored === true,
         preset: String(existing.preset ?? ''),
         presetSource: String(existing.presetSource ?? ''),
+        // 幂等重放：模型也照第一次记下的实值回，不重新 selectModel、不重新挑模型
+        model: String(existing.model ?? ''),
+        reasoningEffort: String(existing.reasoningEffort ?? ''),
+        modelSource: String(existing.modelSource ?? ''),
+        reuseReason: String(existing.reuseReason ?? ''),
       };
     }
     // 契约 §1：只允许继续**自己**的 DSH 会话。别人的 id 一律按失效处理 ——
@@ -4898,12 +5089,18 @@ export function createPeerServer(overrides = {}) {
       // 否则「不点名」与「点名默认工作区」会变成两个永不相等的工作区键。
       workspace: normalizeWorkspaceKey(typeof workspace === 'string' && workspace !== '' ? workspace : config.workspace),
       permission: permission !== '' ? permission : config.permission,
+      // 0.15.0-α（决定 P1）：点名模型时它进身份；没点名时是空串（老键形状一字不变）
+      model: normalizeModelKey(model),
+      reasoningEffort: model === '' ? '' : normalizeEffortKey(modelEffort),
     };
     const nowMs = config.now();
     const reusable = findReusableSession(triple, wanted);
+    // 决定 P1：没有五元全等的会话、但有一条第 1..3 段相同而模型不同的会话时，
+    // 把它交给决策函数 —— 它会给出 action=new / reason=model-mismatch（不许改挂）。
+    const mismatch = reusable === null && triple.model !== '' ? findModelMismatch(triple) : null;
     const verdict = decideSessionAction({
       now: nowMs,
-      existing: reusable,
+      existing: reusable ?? mismatch,
       reuseTtlMs: reusePrefs.sessionReuseTtlMs,
       approvalWindowMs: reusePrefs.sessionNewApprovalWindowMs,
       requestAllowed: reusePrefs.sessionNewRequestAllowed,
@@ -4979,6 +5176,17 @@ export function createPeerServer(overrides = {}) {
     if (typeof workspace === 'string' && workspace !== '') askOptions.workspace = workspace;
     if (typeof permission === 'string' && permission !== '') askOptions.permission = permission;
     if (preset !== '') askOptions.preset = preset;
+    // 决定 P1：点名的模型交给 runner（它负责 selectModel + 如实回报实际生效值）。
+    // 点名模型的那一问**绝不**续聊：五元不匹配时上面已经判成 new；即使匹配（同一个模型）
+    // 续上去也是安全的 —— 会话钉的就是这个模型。
+    if (model !== '') {
+      const slash = model.indexOf('/');
+      askOptions.model = {
+        provider: model.slice(0, slash),
+        model: model.slice(slash + 1),
+        ...(modelEffort === '' ? {} : { reasoningEffort: modelEffort }),
+      };
+    }
     const asked = normalizeRunnerAnswer(
       await runner.ask(prompt, Object.keys(askOptions).length === 0 ? undefined : askOptions),
     );
@@ -5004,6 +5212,19 @@ export function createPeerServer(overrides = {}) {
       config.logger('preset requested=' + preset + ' applied=' + effectivePreset
         + ' source=' + presetSource);
     }
+    // 决定 P1：同一条「请求值 vs runner 回报的生效值」的口径 —— 只信 runner 说的那个。
+    const effectiveModel = typeof asked.model === 'string' ? asked.model : '';
+    const effectiveEffort = typeof asked.reasoningEffort === 'string' ? asked.reasoningEffort : '';
+    const modelSource = model === ''
+      ? 'default'
+      : (effectiveModel !== '' && asked.modelSource === 'request' ? 'request' : 'unsupported');
+    if (model !== '' && config.logger) {
+      config.logger('model requested=' + model + (modelEffort === '' ? '' : '/' + modelEffort)
+        + ' applied=' + (effectiveModel || '-')
+        + (effectiveEffort === '' ? '' : '/' + effectiveEffort)
+        + ' source=' + modelSource
+        + ' reuse=' + reason);
+    }
     const sessionId = randomUUID();
     const startedAt = config.now();
     sessions.set(sessionId, {
@@ -5025,6 +5246,10 @@ export function createPeerServer(overrides = {}) {
       // 决定 D3：会话记录自己记住「这一问实际用哪个 preset、来源是谁」
       preset: effectivePreset,
       presetSource,
+      // 决定 P1：这一问实际生效的模型/强度（runner 读不到就是 ''，不给「已生效」造假）
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
+      modelSource,
       startedAt,
       timeoutSec,
       deadline: startedAt + timeoutSec * 1000,
@@ -5036,6 +5261,24 @@ export function createPeerServer(overrides = {}) {
     });
     requestIds.set(key, sessionId);
     rememberDmSessionOwner(runnerSessionId, peerId);
+    // 0.15.0-α（P2a）：**双写** —— 内存账本 + 落盘台账。
+    // triple **原样**传（workspace 归一化路径 / permission 请求档 / model 请求值）；
+    // model 这个键是**生效值**，与 triple.model 分开存，二者永不互推。
+    // 落盘失败不让这一问失败：会话已经建好了，台账只是「重启后还能续上」的增益。
+    try {
+      sessionLedger.save({
+        runnerSessionId,
+        triple,
+        lastUsedAt: startedAt,
+        workspaceId,
+        workspaceName,
+        preset: effectivePreset,
+        model: effectiveModel,
+      });
+    } catch {
+      // 只记种类与对端短码：台账路径、工作区路径都不进日志
+      if (config.logger) config.logger('[dispatch] ledger save failed peer=' + shortPeer(peerId) + ' reason=store');
+    }
     pruneSessions();
     return {
       sessionId,
@@ -5051,6 +5294,11 @@ export function createPeerServer(overrides = {}) {
       // 决定 D3：实际用的 preset 与来源（'request' | 'default'）
       preset: effectivePreset,
       presetSource,
+      // 决定 P1：实际生效的模型/强度/来源，以及这次为什么复用或新建
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
+      modelSource,
+      reuseReason: reason,
     };
   }
 
@@ -5073,12 +5321,25 @@ export function createPeerServer(overrides = {}) {
       ...outcome,
       preset: String(session.preset ?? ''),
       presetSource: String(session.presetSource ?? ''),
+      // 决定 P1：与 preset 同一条路（会话元数据，不是答复正文）。只有点名了模型的那一问
+      // 才多这两个键 —— 老客户端的答复信封必须一字不差。
+      ...(String(session.model ?? '') === ''
+        ? {}
+        : {
+          model: String(session.model ?? ''),
+          ...(String(session.reasoningEffort ?? '') === '' ? {} : { reasoningEffort: String(session.reasoningEffort) }),
+          modelSource: String(session.modelSource ?? ''),
+        }),
     });
     /** 终态（done/error/timeout）都算结算：名额立刻还给 H4 的并发闸 */
     const settle = (outcome) => {
       session.settled = true;
       // 0.9.0-α：用完了才算「最近用过」—— 滑动的复用窗口锚点在这里刷新
       session.lastUsedAt = config.now();
+      // 0.15.0-α（P2a）：锚点同时刷到台账上（重启后窗口才是**滑动**的，而不是按创建时间算）。
+      // 幂等重放（createAskSession 开头那个 existingId 分支）直接 return，走不到这里 ——
+      // 重放不算「用过」，与内存账本一字不差。touch 自己不抛错（结算路径不该因台账失败）。
+      sessionLedger.touch(session.triple, session.lastUsedAt);
       return withPreset(outcome);
     };
     if (result.status === 'done') {
@@ -5353,6 +5614,45 @@ export function createPeerServer(overrides = {}) {
     }
     // 只有点名了 preset 的那一问才会在 202 回包里多出两个键（见下面 202 的注释）
     const presetNamed = requestedPreset !== '';
+    // ---- 0.15.0-α（决定 P1）：可选的 model / reasoningEffort --------------------
+    // 顺序与 preset 一致：形状错 400 → 不在白名单 403 model-not-allowed → 才派单。
+    // 被拒的请求既不建会话、也不动 H4 的令牌桶（与 preset 同一条理由）。
+    // 两张表取并集：config.askModels（全局）∪ config.askModelsByPeer[本对端]。
+    // 缺省两张都空 = 谁都不能点名模型，绝不悄悄回落到本机默认模型。
+    let requestedModel = '';
+    let requestedEffort = '';
+    if (body.model !== undefined && body.model !== null) {
+      if (typeof body.model !== 'string') {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      const namedModel = body.model.trim();
+      if (!isModelSpec(namedModel)) {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      if (!askModelAllowed(askModelsForPeer(config, auth.peerId), namedModel)) {
+        if (config.logger) {
+          config.logger('[ask] model denied from=' + shortPeer(auth.peerId)
+            + ' model=' + namedModel + ' reason=model-not-allowed');
+        }
+        return { status: 403, body: { error: 'model-not-allowed' }, peerId: auth.peerId };
+      }
+      requestedModel = namedModel;
+    }
+    if (body.reasoningEffort !== undefined && body.reasoningEffort !== null) {
+      if (typeof body.reasoningEffort !== 'string') {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      const namedEffort = body.reasoningEffort.trim();
+      if (!isEffortId(namedEffort)) {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      // 强度只在点名模型时有意义：给一个「哪一轮用」都不清楚的强度 = 报文错，不是策略拒
+      if (requestedModel === '') {
+        return { status: 400, body: { error: 'bad-request' }, peerId: auth.peerId };
+      }
+      requestedEffort = namedEffort;
+    }
+    const modelNamed = requestedModel !== '';
     // ---- 0.8.5-α 契约 §2：可选 workspaceId / permission ----------------------
     // 两个都不传 → 接收方默认工作区 + 默认档，下面这一段一行都不多执行（旧客户端行为不变）。
     // 校验顺序照契约写死：未知 workspaceId(409) → 非法 permission(400) → 超上限(403)。
@@ -5489,6 +5789,9 @@ export function createPeerServer(overrides = {}) {
         permission: dispatchScope ? dispatchScope.permission : '',
         // 0.14.0-alpha（D1）：已过白名单的点名 preset（空串 = 没点名，行为一字不变）
         preset: requestedPreset,
+        // 0.15.0-α（决定 P1）：已过白名单的点名模型（空串 = 没点名，行为一字不变）
+        model: requestedModel,
+        modelEffort: requestedEffort,
         // 0.9.0-α §3：发送方点名「我要新会话」（接收方可以用 sessionNewRequestAllowed 拒绝）
         requestNewSession: body.requestNewSession === true,
       });
@@ -5536,6 +5839,18 @@ export function createPeerServer(overrides = {}) {
         // 没点名时**一个键都不加** —— 老客户端的回包必须一字不差（既有契约，见
         // host/test/dispatch-workspace.test.mjs 的「回包不得多出字段」那条）。
         ...(presetNamed ? { preset: created.preset ?? '', presetSource: created.presetSource ?? 'default' } : {}),
+        // 决定 P1：点名模型的那一问才多这几个键（老客户端的回包必须一字不差）。
+        // model 是 runner 回报的**实际生效值**，读不到就是 ''（绝不拿请求值冒充）；
+        // reuseReason 让调用方看得出「这次为什么新开了会话」（常见的就是 model-mismatch：
+        // 既有会话钉的是别的模型 —— 不允许改挂，于是不复用）。
+        ...(modelNamed
+          ? {
+            model: created.model ?? '',
+            ...(created.reasoningEffort ? { reasoningEffort: created.reasoningEffort } : {}),
+            modelSource: created.modelSource ?? 'unsupported',
+            reuseReason: created.reuseReason ?? '',
+          }
+          : {}),
         // 契约 §4：点名的派单要把「实际生效的那一组」回给发送方（只有 id + 名字）。
         // permission 的语义是**实际生效档**（读不到就是空串）：绝不把请求值当生效值回给
         // 发送方，那会让界面显示「权限已生效」而执行侧其实是别的档。请求值走
@@ -11141,6 +11456,36 @@ export function createPeerServer(overrides = {}) {
   }
 
   /**
+   * GET /v1/dispatch/inventory（0.15.0-α P2b）—— 跨机的「会话清单 + 可点名模型清单」。
+   *
+   * 形状与 dispatch/options 同风格：**只回 id 与时间**，一个路径、一段正文、一个标题都没有
+   * （仓里没有标题来源，编不出来）。
+   *   sessions: 来自台账、peerId 就是**签名证明的那个身份**、且请求档不高于它上限的条目
+   *   models:   config.askModels ∪ config.askModelsByPeer[本对端]（/v1/ask 的白名单同一张表）
+   *
+   * 鉴权只认 auth.peerId：query/body 里的 peerId 一律不看 —— 否则一个对端就能读别人的清单。
+   */
+  function dispatchInventory(req, rawBody) {
+    const auth = authenticate(req, rawBody);
+    if (!auth.ok) return { status: auth.status, body: { error: auth.error }, peerId: null };
+    // 与 /v1/ask、/v1/dispatch/options 同一道门
+    if (!config.allowRemotePrompts) {
+      return { status: 403, body: { error: 'disabled' }, peerId: auth.peerId };
+    }
+    const maxPermission = dispatchPrefs.get().maxPermission;
+    const sessions = sessionLedger.listForPeer(auth.peerId, maxPermission);
+    // 白名单的三种写法都如实表达：`provider/model`、`provider/*`（整个 provider）、`*`（全放行）。
+    // reasoningEfforts **不给**：本机没有权威来源（那是 DSH 目录的事），编一个就是谎。
+    const models = askModelsForPeer(config, auth.peerId).map((entry) => {
+      const spec = String(entry ?? '');
+      const slash = spec.indexOf('/');
+      if (slash < 0) return { provider: spec, model: spec === '' ? '' : '*' };
+      return { provider: spec.slice(0, slash), model: spec.slice(slash + 1) };
+    });
+    return { status: 200, body: { sessions, models }, peerId: auth.peerId };
+  }
+
+  /**
    * 0.9.0-α §5（用户决定）：新建会话的批准被**拒绝或过期**时回落到复用，而不是让这一问失败。
    *
    * 只对 kind=session-new 的排队条目生效：权限档批准是**提权**，拒绝就是拒绝，
@@ -11331,6 +11676,8 @@ export function createPeerServer(overrides = {}) {
     const method = String(req.method ?? 'GET').toUpperCase();
     if (method === 'GET' && url.pathname === '/v1/dispatch/options') return dispatchOptions(req, rawBody);
     if (method === 'GET' && url.pathname === '/v1/dispatch/approval') return dispatchApproval(req, rawBody, url);
+    // 0.15.0-α（P2b）：清单是 GET、无 body；url 不参与取 peerId（只认签名证明的身份）
+    if (method === 'GET' && url.pathname === '/v1/dispatch/inventory') return dispatchInventory(req, rawBody);
     if (DISPATCH_V1_PATHS.includes(url.pathname)) {
       return { status: 405, body: { error: 'method-not-allowed' } };
     }
@@ -12404,6 +12751,8 @@ export function createPeerServer(overrides = {}) {
       digestSummarizer?.start();
       // 0.8.5-α 契约 §3：待批准 10 分钟到期置 expired（同样 unref，close() 里清掉）
       dispatchPending.start();
+      // 0.15.0-α（P2a）：会话台账的清理节拍（条数上限 ∪ 30 天），同样 unref、close() 里清掉
+      sessionLedger.start();
       // 0.12.1：日志轮转节拍（unref；close() 里清掉）。挂上就等一整个间隔再第一次动。
       startLogRotation();
       // 0.10.0-α slice 4b-1：上一段进程遗留的 open 轮重新挂上定时器（过点的立刻结算）
@@ -12449,6 +12798,8 @@ export function createPeerServer(overrides = {}) {
       digestSummarizer?.close();
       // 0.8.5-α 契约 §3：待批准队列同样要收尾（并丢掉只存在内存里的正文）
       dispatchPending.close();
+      // 0.15.0-α（P2a）：会话台账的清理定时器一并收尾（热重载不留定时器）
+      sessionLedger.close();
       // 0.12.1：日志轮转节拍（unref 起来的，热重载必须显式清掉，否则旧实例还在转日志）
       stopLogRotation();
       dispatchPrompts.clear();

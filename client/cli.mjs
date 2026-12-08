@@ -255,6 +255,14 @@ async function cmdAsk(args) {
   // 认不认由**接收方**的白名单决定：不在表里就是 403 preset-not-allowed（不悄悄回落到默认档）。
   if (args.preset === true) throw new Error('--preset needs a value: --preset <name>');
   const preset = typeof args.preset === 'string' ? args.preset.trim() : '';
+  // 0.15.0-α（决定 P1）：--model <provider/model> / --effort <id> 点名这一问的模型与强度。
+  // 认不认由**接收方**的两张白名单决定：不在表里就是 403 model-not-allowed（不悄悄回落默认模型）。
+  // 强度脱离模型没有意义，所以 --effort 单独出现当场拒绝（报文会 400，不如在这里说清楚）。
+  if (args.model === true) throw new Error('--model needs a value: --model <provider>/<model>');
+  if (args.effort === true) throw new Error('--effort needs a value: --effort <id>');
+  const model = typeof args.model === 'string' ? args.model.trim() : '';
+  const effort = typeof args.effort === 'string' ? args.effort.trim() : '';
+  if (effort !== '' && model === '') throw new Error('--effort needs --model');
   const dir = stateDir(args);
   const me = identity(dir);
   const prompt = args._.join(' ').trim();
@@ -273,6 +281,8 @@ async function cmdAsk(args) {
       prompt,
       timeoutSec: Number(args.timeout || 300),
       ...(preset === '' ? {} : { preset }),
+      ...(model === '' ? {} : { model }),
+      ...(effort === '' ? {} : { reasoningEffort: effort }),
     },
   });
   const sessionId = accepted.sessionId;
@@ -301,6 +311,16 @@ async function cmdAsk(args) {
   const sourceRaw = String(accepted?.presetSource ?? settled?.presetSource ?? '');
   const presetSource = sourceRaw === 'request' || sourceRaw === 'default' ? sourceRaw : '?';
   process.stderr.write('preset=' + presetName + '（source=' + presetSource + '）\n');
+  // 决定 P1：点名模型时也把「实际用的模型 + 来源」写进 stderr（202 回执优先；没有就 ?）
+  if (model !== '') {
+    const appliedModel = String(accepted?.model ?? settled?.model ?? '') || '?';
+    const appliedEffort = String(accepted?.reasoningEffort ?? settled?.reasoningEffort ?? '');
+    const rawSource = String(accepted?.modelSource ?? settled?.modelSource ?? '');
+    const seen = rawSource === 'request' || rawSource === 'unsupported' ? rawSource : '?';
+    process.stderr.write('model=' + appliedModel + (appliedEffort === '' ? '' : '/' + appliedEffort) + '（source=' + seen + '）\n');
+    const reuseReason = String(accepted?.reuseReason ?? '');
+    if (reuseReason !== '') process.stderr.write('reuse=' + reuseReason + '\n');
+  }
   if (settled.status === 'done') {
     console.log(settled.reply);
     return;
