@@ -206,6 +206,11 @@ export async function startCluster(t, options = {}) {
       listenHost: '127.0.0.1',
       stateDir: dirs[index],
       requireEncryption,
+      // 0.15.0-alpha 隔离：这些用例只用显式 baseUrl 通信，绝不需要局域网自发现。
+      // 而自发现的 UDP 端口是**固定** 17789，与本机真机在线的插件同端口 —— Windows 允许重复绑定，
+      // 于是测试节点会听到真机的信标，进而在别人的群里做成员探测/投票，表现为全量并发下的
+      // quorum-unavailable 与 group-post 断言红（单文件跑却是绿的）。测试里必须关掉。
+      discovery: { enabled: false },
       ...(nowOverride ? { now: nowOverride } : {}),
       allowRemotePrompts: true,
       logger,
